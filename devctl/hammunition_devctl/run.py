@@ -176,9 +176,12 @@ def _contained(argv: Sequence[str], timeout: int, unit: str) -> Result:
     a service's cgroup is not. ``systemd-run --wait`` returns after the unit
     has stopped, and ``KillMode=control-group`` takes everything in it with the
     main process. On the deadline the unit is killed from outside first. One
-    monotonic deadline of ``EMPTY_WAIT_S + BACKSTOP_WAIT_S`` then bounds every
-    look, kill and wait; a unit not seen stopped by it is
-    :data:`UNIT_NOT_EMPTY`, never a quiet success."""
+    monotonic deadline of ``EMPTY_WAIT_S + BACKSTOP_WAIT_S + METADATA_S +
+    CLEANUP_S`` then bounds the whole wind-down: the unit-empty wait ends
+    ``METADATA_S + CLEANUP_S`` before it, the manager-record read gets the
+    ``METADATA_S`` slice and the cleanup the ``CLEANUP_S`` tail. A unit not
+    seen stopped within its share is :data:`UNIT_NOT_EMPTY`, never a quiet
+    success."""
     _forget(unit, time.monotonic() + CALL_CAP_S)
     full = [
         SYSTEMD_RUN,
