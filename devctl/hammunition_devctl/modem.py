@@ -24,7 +24,7 @@ import stat
 from pathlib import Path
 from typing import Any
 
-from hammunition_devctl.run import run
+from hammunition_devctl.run import Result, run
 
 __all__ = ["OUTCOMES", "read_modem", "reset"]
 
@@ -34,6 +34,12 @@ TOOL_ARGV_TAIL = ("recover", "--yes")
 the tool otherwise asks about on a terminal, and there is none here."""
 TIMEOUT_BIN = "/usr/bin/timeout"
 TIMEOUT_S = 300
+KILL_AFTER_S = 10
+"""``timeout --kill-after``: a tool that ignores the TERM is killed this long
+after it. The runner's own bound (:func:`reset`) is longer still and kills the
+whole process group."""
+ANCHOR = "/"
+"""The top of the directory chain that is checked (the tests move it)."""
 LOCK = "/run/quectel-usbnet-recover.lock"
 """The resume hook's own lock file, so the two share one recovery at a time."""
 USB_SYSFS = Path("/sys/bus/usb/devices")
@@ -43,6 +49,7 @@ ROOT_UID = 0
 _MM_LIST = ("mmcli", "-L")
 _MM_PATH = "/org/freedesktop/ModemManager1/Modem/"
 _RUNG = re.compile(r"^recovered at rung (1|2|3|4|4b|5):", re.MULTILINE)
+_HEALTHY = re.compile(r"^already healthy:", re.MULTILINE)
 
 OUTCOMES = {
     "recovered": 0,
@@ -99,24 +106,60 @@ def _only_root_writes(info: os.stat_result, kind: int) -> bool:
     )
 
 
-def _tool_problem() -> tuple[str, str] | None:
-    """``(outcome, reason)`` when the tool must not be run, else ``None``."""
-    try:
-        info = os.lstat(TOOL)
-    except FileNotFoundError:
-        return "tool-missing", f"{TOOL} is not installed; run quectel-usbnet install-resume-hook"
-    except OSError as exc:
-        return "unsafe", f"{TOOL} could not be checked: {exc.strerror}"
-    try:
-        parent = os.lstat(os.path.dirname(TOOL))
-    except OSError:
-        return "unsafe", f"{os.path.dirname(TOOL)} could not be checked"
-    if not _only_root_writes(info, stat.S_IFREG) or not _only_root_writes(parent, stat.S_IFDIR):
-        return "unsafe", (
-            f"refusing to run {TOOL}: it is not a root-owned regular file in a "
-            "root-owned directory that only root can write"
-        )
-    return None
+_UNSAFE = (
+    "refusing to run {tool}: it is not a root-owned regular file, with every "
+    "directory above it root-owned and writable only by root"
+)
+
+Identity = tuple[tuple[int, int], ...]
+
+
+def _chain() -> list[str]:
+    """The tool's directories from :data:`ANCHOR` down to its own, then the tool."""
+    anchor = Path(ANCHOR)
+    parents = [p for p in Path(TOOL).parents if p == anchor or anchor in p.parents]
+    return [str(p) for p in reversed(parents)] + [TOOL]
+
+
+def _tool_check() -> tuple[str, str, Identity | None]:
+    """``(outcome, reason, identity)``: ``outcome`` is ``""`` when the tool may
+    be run. Every directory above the tool must be a real directory (never a
+    symlink: lstat), root-owned and not group- or other-writable, and the tool
+    a regular file likewise. ``identity`` is each component's device and inode,
+    for :func:`_unchanged`."""
+    chain = _chain()
+    seen: list[tuple[int, int]] = []
+    for path in chain:
+        kind = stat.S_IFREG if path == TOOL else stat.S_IFDIR
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            if path == TOOL:
+                return "tool-missing", f"{TOOL} is not installed; run quectel-usbnet install-resume-hook", None
+            return "unsafe", _UNSAFE.format(tool=TOOL), None
+        except OSError:
+            return "unsafe", _UNSAFE.format(tool=TOOL), None
+        if not _only_root_writes(info, kind):
+            return "unsafe", _UNSAFE.format(tool=TOOL), None
+        seen.append((info.st_dev, info.st_ino))
+    return "", "", tuple(seen)
+
+
+def _between_check_and_exec() -> None:
+    """A seam: a test swaps a directory here, in the window the recheck closes."""
+
+
+def _unchanged(before: Identity) -> bool:
+    """Check the whole chain again, now, and that it is the very same objects.
+
+    The recovery tool is run by path (``timeout`` needs one, and the tool
+    resolves its own), so the check cannot be bound to the file. What this
+    leaves is the time between this call and the kernel's exec of the path: a
+    window of microseconds that only someone who can already write a directory
+    above the tool could use, and every such directory has just been shown to
+    be root's alone."""
+    outcome, _, now = _tool_check()
+    return outcome == "" and now == before
 
 
 def _open_lock() -> int | None:
@@ -146,10 +189,10 @@ def reset() -> tuple[int, list[str]]:
 
     Returns ``(exit_code, problems)``; ``problems`` are for stderr.
     """
-    problem = _tool_problem()
-    if problem is not None:
-        _say(problem[0])
-        return OUTCOMES[problem[0]], [problem[1]]
+    verdict, reason, identity = _tool_check()
+    if verdict != "" or identity is None:
+        _say(verdict or "unsafe")
+        return OUTCOMES[verdict or "unsafe"], [reason]
     fd = _open_lock()
     if fd is None:
         _say("unsafe")
@@ -160,20 +203,47 @@ def reset() -> tuple[int, list[str]]:
         except OSError:
             _say("busy")
             return OUTCOMES["busy"], ["a recovery is already running; wait for it to finish"]
+        _between_check_and_exec()
+        if not _unchanged(identity):
+            _say("unsafe")
+            return OUTCOMES["unsafe"], [_UNSAFE.format(tool=TOOL)]
         done = run(
-            (TIMEOUT_BIN, str(TIMEOUT_S), TOOL, *TOOL_ARGV_TAIL), timeout=TIMEOUT_S + 30
+            (
+                TIMEOUT_BIN,
+                f"--kill-after={KILL_AFTER_S}",
+                str(TIMEOUT_S),
+                TOOL,
+                *TOOL_ARGV_TAIL,
+            ),
+            timeout=TIMEOUT_S + KILL_AFTER_S + 20,
         )
+        # The lock stays held through the state read below, so a second
+        # recovery cannot start while this one is still being judged.
+        outcome, rung = _judge(done)
     finally:
         os.close(fd)
-    if done.ok:
-        found = _RUNG.findall(done.stdout)
-        _say("recovered", found[-1] if found else "none")
-        return 0, []
-    if done.returncode == 124:
-        outcome = "timeout"
-    elif _quectel_on_bus():
-        outcome = "still-down"
-    else:
-        outcome = "power-cycle"
-    _say(outcome)
+    _say(outcome, rung)
     return OUTCOMES[outcome], []
+
+
+def _failure() -> str:
+    return "still-down" if _quectel_on_bus() else "power-cycle"
+
+
+def _judge(done: Result) -> tuple[str, str | None]:
+    """The honest outcome. Exit 0 is believed only with a valid rung line (or
+    the tool's "already healthy" line) and a modem ModemManager now lists."""
+    # 124: timeout(1) stopped the tool, or the runner's own deadline passed.
+    # 137 or -9: the tool ignored the TERM and --kill-after killed it (the
+    # KILL goes to timeout's whole group, itself included, hence -9).
+    if done.returncode in (124, 137, -9):
+        return "timeout", None
+    if not done.ok:
+        return _failure(), None
+    found = _RUNG.findall(done.stdout)
+    healthy = _HEALTHY.search(done.stdout) is not None
+    if not found and not healthy:
+        return _failure(), None
+    if read_modem()["state"] != "detected":
+        return _failure(), None
+    return "recovered", found[-1] if found else "none"

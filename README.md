@@ -281,11 +281,20 @@ shows what came of it: recovered (and at which step), still down, a full power
 cycle needed, timed out, the recovery tool not installed, refused, or already
 running. The verb takes no arguments and runs one fixed command, the root-owned
 `/usr/local/libexec/quectel-usbnet recover --yes` that `quectel-usbnet
-install-resume-hook` installs, under `timeout 300`. It refuses to run that file
-unless it is a regular file owned by root that only root can write, in a
-directory that only root can write (the resume hook's own test), and it takes
-the hook's lock, so two clicks, or a click during a resume recovery, never run
-two. The Qt tray does not have this group yet.
+install-resume-hook` installs, under `timeout --kill-after=10 300`; whatever
+is still running at the end is killed with its whole process group, and the
+lock is held until then. It refuses to run that file unless it is a regular
+file owned by root that only root can write, and every directory above it, up
+to `/`, is a real directory owned by root that only root can write. The check
+is made, then made again just before the run, and the run is refused if any
+directory changed in between. It cannot be tied to the file itself, because the
+tool is started by its path, so a window of a few microseconds remains between
+that last check and the kernel starting the tool; only an account that can
+already write one of those root-owned directories could use it. It takes the
+resume hook's lock, so two clicks, or a click during a resume recovery, never
+run two. Exit 0 from the tool is believed only if it printed its own
+"recovered at rung" or "already healthy" line and ModemManager then lists a
+modem; otherwise the outcome is *still down* (or *power cycle*). The Qt tray does not have this group yet.
 
 `HELPER` is `/usr/local/libexec/hammunition-devctl`. A service's scope comes
 from its row, and a name must have the shape the helper accepts

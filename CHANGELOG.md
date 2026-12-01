@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Harden modem reset (#53).
 - **Reset modem** (#53): the Plasma applet shows *Modem not detected* when ModemManager lists no modem but a Quectel device (USB vendor `2c7c`) is on the bus, and offers **Reset modem** there and next to a detected modem. It runs the new `modem reset` helper verb through pkexec, which runs the root-owned `quectel-usbnet recover --yes` with a fixed argv under `timeout 300`, refuses a tool root does not own, and allows one run at a time. The popup says whether it recovered (and at which step), is still down, needs a power cycle, timed out, or could not run. New verbs (contract 1, additive): `modem state`, `modem reset`. The Qt tray does not have this yet.
 
 - **Network Repair** (#51): one click, first in the Qt tray's menu and in the Plasma popup (and in the applet icon's right-click menu), makes cellular the main connection and takes Wi-Fi and Ethernet out of the default route until you turn it off or it expires (2 hours by default). While it is on the icon changes (a dark disc, an amber ring, four cellular bars) and the tooltip says "Network Repair: cellular first, until HH:MM" or "no expiry". Turning it on asks first (the VPN will reconnect over cellular; cellular data is metered); turning it off never asks. It is the CLI's `cell-first` mode under the name the owner sees: the helper's verbs and JSON are unchanged. `HAMMUNITION_UPLINK_CLI` names the manager's CLI by absolute path (default search unchanged), for a machine where the `quectel-usbnet` on `PATH` is an older one without `uplink`.
