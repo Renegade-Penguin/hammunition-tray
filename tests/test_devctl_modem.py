@@ -602,6 +602,8 @@ def _stand_ins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         "#!/bin/sh\n"
         f'echo "$*" >> {d}/ctl.log\n'
         f'if [ -e {d}/slow ]; then exec sleep 20; fi\n'
+        f'if [ "$1" = show ] && [ -e {d}/slowshow ]; then exec sleep 20; fi\n'
+        f'if [ "$1" = reset-failed ] && [ -e {d}/slowforget ]; then exec sleep 20; fi\n'
         'case "$1" in\n'
         f'  show) cat {d}/show.out 2>/dev/null ;;\n'
         f'  is-active) if [ -e {d}/stopped ]; then echo inactive; exit 3; else echo active; fi ;;\n'
@@ -783,3 +785,66 @@ def test_a_manager_that_will_not_answer_cannot_hold_the_lock_past_the_deadline(
     assert (code, out) == (1, "outcome: stuck\n")
     # 1 s run + one 1 s window + three capped reads; never the 20 s a call takes
     assert elapsed < 6, f"the wait was {elapsed:.1f} s"
+
+
+def test_one_deadline_covers_the_wait_the_record_and_the_cleanup(
+    world: dict[str, Path],
+    as_root: None,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The unit empties late in its wait, then the record read and the cleanup
+    both hang. reset() is still bounded by the documented sum, not by the sum of
+    fresh per-call allowances."""
+    import threading
+    import time
+
+    from hammunition_devctl import run as run_mod
+
+    d = _stand_ins(tmp_path, monkeypatch)
+    (d / "slowshow").write_text("")
+    (d / "slowforget").write_text("")
+    monkeypatch.setattr(run_mod, "CALL_CAP_S", 1.0)
+    monkeypatch.setattr(run_mod, "EMPTY_WAIT_S", 0.4)
+    monkeypatch.setattr(run_mod, "BACKSTOP_WAIT_S", 0.4)
+    monkeypatch.setattr(run_mod, "METADATA_S", 0.3)
+    monkeypatch.setattr(run_mod, "CLEANUP_S", 0.3)
+    _usb(world, "1-4", "2c7c")
+    set_runner(None)
+    # the first reset-failed (before the run) hangs one call cap; the run takes 1 s;
+    # the unit then reads inactive late in its 0.8 s wait
+    threading.Timer(2.5, lambda: (d / "stopped").write_text("")).start()
+    started = time.monotonic()
+    code, out, _ = _reset(as_root, capsys)
+    elapsed = time.monotonic() - started
+    bound = 1.0 + 1.0 + (0.4 + 0.4 + 0.3 + 0.3) + 0.4
+    assert (code, out) == (1, "outcome: timeout\n")
+    assert elapsed < bound, f"{elapsed:.2f} s against a bound of {bound:.2f} s"
+
+
+def test_a_record_that_cannot_be_read_in_time_is_the_honest_outcome_not_a_guessed_timeout(
+    world: dict[str, Path],
+    as_root: None,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import time
+
+    from hammunition_devctl import run as run_mod
+
+    d = _stand_ins(tmp_path, monkeypatch)
+    (d / "quick").write_text("255")
+    (d / "quick.err").write_text("")
+    (d / "stopped").write_text("")
+    (d / "slowshow").write_text("")  # only the metadata read hangs
+    monkeypatch.setattr(run_mod, "CALL_CAP_S", 5.0)
+    monkeypatch.setattr(run_mod, "METADATA_S", 0.4)
+    monkeypatch.setattr(run_mod, "CLEANUP_S", 0.3)
+    _usb(world, "1-4", "2c7c")
+    set_runner(None)
+    started = time.monotonic()
+    code, out, _ = _reset(as_root, capsys)
+    assert (code, out) == (1, "outcome: still-down\n")
+    assert time.monotonic() - started < 3, "the read was cut at its share of the deadline"

@@ -293,7 +293,7 @@ start a second service of the same fixed name while the first exists, and that
 refusal is reported as the reset not starting. Without systemd as init the
 reset does not run and says so.
 
-**What decides "timed out".** Only the manager's own record of the service (whether its main process died of SIGKILL) and the helper's own deadline; nothing the recovery tool prints can say it. A failed service's record is read and then cleared with `reset-failed`, before and after every run. Every look at the service, every kill and every wait is bounded by one wall-clock deadline of about two minutes, so a manager that stops answering cannot hold the lock longer.
+**What decides "timed out".** Only the manager's own record of the service (whether its main process died of SIGKILL) and the helper's own deadline; nothing the recovery tool prints can say it. A failed service's record is read and then cleared with `reset-failed`, before and after every run. After the run, every look at the service, every kill, the read of its record and the cleanup share one wall-clock deadline of 130 seconds (120 for the service to be seen stopped, 5 to read its record, 5 to clear it), and each systemd call is cut to what remains. If the record cannot be read in time, the outcome is the honest one from the exit status, never a guessed timeout. The most a reset can hold the lock is therefore about eight minutes: up to 15 seconds clearing an old record before the run, up to 330 seconds of run, 130 seconds of wind-down, and a few seconds reaping the systemd client.
 
 **The service's environment.** The recovery tool does not inherit anything from
 the person, the tray or the pkexec session: the service is started by the
