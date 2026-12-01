@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Contain the modem reset child (#56).
 - Harden modem reset (#53).
 - **Reset modem** (#53): the Plasma applet shows *Modem not detected* when ModemManager lists no modem but a Quectel device (USB vendor `2c7c`) is on the bus, and offers **Reset modem** there and next to a detected modem. It runs the new `modem reset` helper verb through pkexec, which runs the root-owned `quectel-usbnet recover --yes` with a fixed argv under `timeout 300`, refuses a tool root does not own, and allows one run at a time. The popup says whether it recovered (and at which step), is still down, needs a power cycle, timed out, or could not run. New verbs (contract 1, additive): `modem state`, `modem reset`. The Qt tray does not have this yet.
 

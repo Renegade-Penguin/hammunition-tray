@@ -45,6 +45,8 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
     monkeypatch.setattr(modem, "ROOT_UID", os.getuid())
     # the real chain ends at "/"; under tmp it ends at the test's own root
     monkeypatch.setattr(modem, "ANCHOR", str(tmp_path))
+    # the fake runner never starts a unit; the fail-closed path has its own tests
+    monkeypatch.setattr(modem, "_containment_problem", lambda: None)
     return {"tool": tool, "libexec": libexec, "run": run_dir, "usb": usb}
 
 
@@ -340,7 +342,7 @@ def test_reset_takes_no_arguments(extra: list[str]) -> None:
 
 def test_the_command_is_one_constant_argv() -> None:
     assert modem.TOOL_ARGV_TAIL == ("recover", "--yes")
-    assert modem.KILL_AFTER_S == 10
+    assert modem.KILL_AFTER_S == 10 and modem.UNIT == "hammunition-modem-reset"
     assert modem.TOOL == "/usr/local/libexec/quectel-usbnet"
     assert modem.TIMEOUT_BIN == "/usr/bin/timeout" and modem.TIMEOUT_S == 300
 
@@ -453,30 +455,91 @@ def _gone(pid: int) -> bool:
     return False
 
 
-def test_a_term_ignoring_tool_and_its_child_are_killed_and_the_lock_is_free_after(
+def test_reset_without_containment_fails_closed_and_runs_nothing(
+    world: dict[str, Path],
+    as_root: None,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(modem, "_containment_problem", lambda: "systemd is not the running init")
+    runner = FakeRunner()
+    set_runner(runner)
+    code, out, err = _reset(as_root, capsys)
+    assert (code, out) == (2, "outcome: no-containment\n")
+    assert "systemd" in err and runner.calls == []
+    assert not Path(modem.LOCK).exists(), "nothing is locked for a run that never starts"
+
+
+def test_a_unit_that_would_not_start_is_no_containment_and_a_stuck_one_is_stuck(
+    world: dict[str, Path], as_root: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from hammunition_devctl import run as run_mod
+
+    set_runner(FakeRunner({_argv(world): Result(run_mod.UNIT_NOT_STARTED, "", "no")}))
+    assert _reset(as_root, capsys)[:2] == (2, "outcome: no-containment\n")
+    set_runner(FakeRunner({_argv(world): Result(run_mod.UNIT_NOT_EMPTY, "", "")}))
+    assert _reset(as_root, capsys)[:2] == (1, "outcome: stuck\n")
+
+
+def test_reset_runs_the_command_in_the_fixed_unit(
+    world: dict[str, Path],
+    as_root: None,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: dict[str, object] = {}
+
+    def runner(argv: object, **kw: object) -> Result:  # pragma: no cover - replaced below
+        raise AssertionError
+
+    from hammunition_devctl import run as run_mod
+
+    def fake_run(argv: object, *, timeout: int | None = None, unit: str | None = None) -> Result:
+        seen.update(argv=tuple(argv), timeout=timeout, unit=unit)  # type: ignore[arg-type]
+        return Result(1, "", "")
+
+    monkeypatch.setattr(modem, "run", fake_run)
+    _reset(as_root, capsys)
+    assert seen["unit"] == modem.UNIT == "hammunition-modem-reset"
+    assert seen["argv"] == _argv(world)
+    assert seen["timeout"] == modem.TIMEOUT_S + modem.KILL_AFTER_S + 20
+    assert run_mod.UNIT_NOT_STARTED != run_mod.UNIT_NOT_EMPTY
+
+
+def test_a_descendant_that_leaves_the_process_group_is_dead_before_the_lock_is_released(
     world: dict[str, Path],
     as_root: None,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    if not os.path.exists("/usr/bin/timeout"):
-        pytest.skip("no /usr/bin/timeout here")
-    pidfile = tmp_path / "child.pid"
+    import test_run_real as real  # the user manager stands in for root's
+
+    if real.USER_ENV is None:
+        pytest.skip("no systemd user manager to stand in for root's")
+    from hammunition_devctl import run as run_mod
+
+    pidfile = tmp_path / "pid"
+    escape = tmp_path / "escape.py"
+    escape.write_text(real.ESCAPE)
     _stub(
         world,
-        f"trap '' TERM\n(trap '' TERM; echo $$ > {pidfile}; while :; do sleep 1; done) &\n"
-        "while :; do sleep 1; done\n",
+        f"trap '' TERM\n/usr/bin/python3 {escape} {pidfile} &\nwhile :; do sleep 1; done\n",
     )
     monkeypatch.setattr(modem, "TIMEOUT_S", 1)
     monkeypatch.setattr(modem, "KILL_AFTER_S", 1)
+    monkeypatch.setattr(modem, "UNIT", f"hammunition-test-{os.getpid()}")
+    monkeypatch.setattr(run_mod, "MANAGER", ("--user",))
+    monkeypatch.setattr(run_mod, "CLIENT_ENV_EXTRA", dict(real.USER_ENV))
+    monkeypatch.setattr(run_mod, "ROOT_UID", os.getuid())
     _usb(world, "1-4", "2c7c")
-    set_runner(None)  # the real runner, the real timeout(1), the stub tool
+    set_runner(None)
     code, out, _ = _reset(as_root, capsys)
     assert (code, out) == (1, "outcome: timeout\n")
-    assert _gone(int(pidfile.read_text()))
+    # reset() has returned, so the lock is closed: the escaped child must already be gone
+    assert not real._alive(int(pidfile.read_text()))
     fd = os.open(modem.LOCK, os.O_WRONLY)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # nobody holds it any more
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     finally:
         os.close(fd)

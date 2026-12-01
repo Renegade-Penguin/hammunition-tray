@@ -281,9 +281,11 @@ shows what came of it: recovered (and at which step), still down, a full power
 cycle needed, timed out, the recovery tool not installed, refused, or already
 running. The verb takes no arguments and runs one fixed command, the root-owned
 `/usr/local/libexec/quectel-usbnet recover --yes` that `quectel-usbnet
-install-resume-hook` installs, under `timeout --kill-after=10 300`; whatever
-is still running at the end is killed with its whole process group, and the
-lock is held until then. It refuses to run that file unless it is a regular
+install-resume-hook` installs, under `timeout --kill-after=10 300`, as a transient systemd
+service (`hammunition-modem-reset`). Whatever is still running at the end is
+killed with the service's whole cgroup, which nothing inside can leave, and the
+lock is held until the service is seen stopped. Without systemd as init the
+reset does not run and says so. It refuses to run that file unless it is a regular
 file owned by root that only root can write, and every directory above it, up
 to `/`, is a real directory owned by root that only root can write. The check
 is made, then made again just before the run, and the run is refused if any
