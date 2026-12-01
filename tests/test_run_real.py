@@ -179,5 +179,6 @@ def test_a_unit_that_does_not_empty_is_reported_not_swallowed(
 ) -> None:
     monkeypatch.setattr(run_mod, "_unit_empty", lambda name, wait=0.0: False)
     monkeypatch.setattr(run_mod, "EMPTY_WAIT_S", 0.2)
+    monkeypatch.setattr(run_mod, "BACKSTOP_WAIT_S", 0.2)
     result = run(_script(tmp_path, "echo hi\n"), timeout=20, unit=unit)
     assert result.returncode == run_mod.UNIT_NOT_EMPTY
