@@ -33,6 +33,14 @@ var ACTIVE = ["active", "inactive", "failed", "activating", "unknown"];
 var ENABLED = ["enabled", "disabled", "static", "not-found", "unknown"];
 var SCOPES = ["user", "system"];
 
+// The cellular modem (`modem state`, `pkexec modem reset`). The states the
+// helper prints, and the outcomes `modem reset` prints on stdout as
+// `outcome: NAME [rung=R]`; the switch in modemResetMessage is the closed list
+// of outcomes. Nothing else is ever shown from either.
+var MODEM_STATES = ["detected", "not-detected", "absent", "unknown"];
+var MODEM_RUNGS = ["1", "2", "3", "4", "4b", "5", "none"];
+var MODEM_OUTCOME_LINE = /^outcome: ([a-z-]+)(?: rung=(\w+))?$/;
+
 // The uplink modes the helper accepts (`uplink auto|cell-first`), the closed
 // list of durations this applet offers (`--for`; "0" is no expiry) and the one
 // it starts on. controls.py has the same tables.
@@ -100,6 +108,18 @@ function strings(tr) {
     };
 }
 
+// The Modem group's fixed sentences. Applet only: the Qt tray has no such
+// group yet, so these stay out of the table the parity test holds equal.
+function modemStrings(tr) {
+    return {
+        group_modem: tr("Modem"),
+        modem_reset: tr("Reset modem"),
+        modem_resetting: tr("Resetting modem…"),
+        modem_read_error: tr("Could not read the modem state"),
+        modem_parse_error: tr("Could not parse the modem state")
+    };
+}
+
 function text(row, key) {
     var v = row[key];
     return typeof v === "string" ? v : "";
@@ -161,6 +181,14 @@ function parseRadios(stdout) {
     });
 }
 
+// Throws on anything but the document the helper always prints. A state a
+// newer helper might add reads as unknown, which offers nothing.
+function parseModem(stdout) {
+    var doc = document_(stdout, "modem");
+    var state = text(doc, "state");
+    return { state: MODEM_STATES.indexOf(state) === -1 ? "unknown" : state, detail: text(doc, "detail") };
+}
+
 // A real calendar date and clock time with an offset; JavaScript's own parser
 // is more forgiving, so the fields are checked one by one (controls.py's
 // _stamp_ok does the same).
@@ -203,9 +231,9 @@ function argparseRefusal(stderr) {
 
 // {doc, unsupported, error, keep}: keep means the last good rows stay on
 // screen, as the device list does after a failed read. kind is "services",
-// "radios" or "uplink".
+// "radios", "modem" or "uplink".
 function pollOutcome(kind, code, stdout, stderr, tr) {
-    var s = strings(tr);
+    var s = kind === "modem" ? modemStrings(tr) : strings(tr);
     var readError = s[kind + "_read_error"];
     var parseError = s[kind + "_parse_error"];
     // Not there: the device poll says so, and the groups hide with it.
@@ -223,7 +251,8 @@ function pollOutcome(kind, code, stdout, stderr, tr) {
     try {
         var body = (stdout || "").trim();
         doc = kind === "services" ? parseServices(body)
-            : kind === "radios" ? parseRadios(body) : parseUplink(body);
+            : kind === "radios" ? parseRadios(body)
+            : kind === "modem" ? parseModem(body) : parseUplink(body);
         parsed = JSON.parse(body);
     } catch (e) {
         return { doc: null, unsupported: false, error: parseError, keep: true };
@@ -294,6 +323,58 @@ function radioVerb(row) {
 
 function radioEnabled(row, acting) {
     return !acting && row.present && RADIO_NAMES.indexOf(row.name) !== -1;
+}
+
+// The Modem group shows only when the modem is there or should be: ModemManager
+// lists one, or lists none while a Quectel device is on the USB bus.
+function modemVisible(row) {
+    return row !== null && (row.state === "detected" || row.state === "not-detected");
+}
+
+function modemLabel(row, tr) {
+    return row.state === "not-detected" ? tr("Modem not detected") : tr("Modem detected");
+}
+
+function modemResetEnabled(row, acting) {
+    return !acting && modemVisible(row);
+}
+
+// Always through pkexec by its path, and nothing else on the line.
+function modemResetArgv(pkexec, helper) {
+    return [pkexec, helper, "modem", "reset"];
+}
+
+// What a finished `pkexec HELPER modem reset` says, as {message, error}. The
+// helper's one stdout line is read against a closed list; its words are never
+// shown. pkexec's own 126 (prompt dismissed) and 127 (refused) say nothing,
+// as for every other action. A run that printed no outcome shows the helper's
+// stderr line, or the exit code.
+function modemResetMessage(code, stdout, stderr, tr) {
+    if (code === 126 || code === 127) return { message: "", error: false };
+    var first = ((stdout || "").split("\n")[0] || "").trim();
+    var m = MODEM_OUTCOME_LINE.exec(first);
+    if (m === null) {
+        var why = directError(code, stderr, tr);
+        return { message: why !== "" ? why : tr("The modem reset gave no clear answer."), error: true };
+    }
+    switch (m[1]) {
+    case "recovered":
+        return { message: m[2] !== undefined && m[2] !== "none" && MODEM_RUNGS.indexOf(m[2]) !== -1
+            ? tr("Modem recovered (recovery step %1)", m[2]) : tr("Modem recovered"), error: false };
+    case "still-down":
+        return { message: tr("The modem is still down. Try again, or restart the computer."), error: true };
+    case "power-cycle":
+        return { message: tr("The modem is gone from the USB bus. A full power cycle is needed: shut down, wait a minute, start again."), error: true };
+    case "timeout":
+        return { message: tr("The reset took too long and was stopped. The modem may still be down."), error: true };
+    case "tool-missing":
+        return { message: tr("Modem reset is not set up: quectel-usbnet's recovery tool is not installed."), error: true };
+    case "unsafe":
+        return { message: tr("Modem reset was refused: the recovery tool is not a root-owned file only root can write."), error: true };
+    case "busy":
+        return { message: tr("A modem reset is already running."), error: true };
+    }
+    return { message: tr("The modem reset gave no clear answer."), error: true };
 }
 
 function uplinkModeLabel(mode, tr) {
