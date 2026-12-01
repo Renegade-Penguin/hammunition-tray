@@ -57,6 +57,11 @@ BACKSTOP_WAIT_S = 90.0
 unit's own ``RuntimeMaxSec`` (the deadline plus 60 s) must have stopped it.
 Only after both is a unit called not empty, and the lock is let go."""
 POLL_S = 0.25
+METADATA_S = 5.0
+CLEANUP_S = 5.0
+"""Time reserved after the unit-empty wait, inside the same deadline: one for
+reading the unit's record, one for clearing it. The whole of a unit's wind-down
+is ``EMPTY_WAIT_S + BACKSTOP_WAIT_S + METADATA_S + CLEANUP_S`` from one moment."""
 CALL_CAP_S = 15.0
 """The most one systemctl call may take, and the time a single read of the unit's record may use."""
 CLIENT_REAP_S = 10.0
@@ -205,12 +210,13 @@ def _contained(argv: Sequence[str], timeout: int, unit: str) -> Result:
     timed_out = False
     client_stuck = False
     out = err = ""
+    window = EMPTY_WAIT_S + BACKSTOP_WAIT_S + METADATA_S + CLEANUP_S
     try:
         out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
-        deadline = time.monotonic() + EMPTY_WAIT_S + BACKSTOP_WAIT_S
-        _kill_unit(unit, deadline)
+        end = time.monotonic() + window
+        _kill_unit(unit, end - METADATA_S - CLEANUP_S)
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except OSError:
@@ -219,20 +225,23 @@ def _contained(argv: Sequence[str], timeout: int, unit: str) -> Result:
             proc.communicate(timeout=CLIENT_REAP_S)
         except subprocess.TimeoutExpired:
             try:
-                proc.wait(timeout=max(0.0, min(CLIENT_REAP_S, deadline - time.monotonic())))
+                proc.wait(timeout=max(0.0, min(CLIENT_REAP_S, end - METADATA_S - CLEANUP_S - time.monotonic())))
             except subprocess.TimeoutExpired:
                 client_stuck = True  # the client cannot be reaped: report it, do not wait for it
     else:
-        deadline = time.monotonic() + EMPTY_WAIT_S + BACKSTOP_WAIT_S
+        end = time.monotonic() + window
+    wait_until = end - METADATA_S - CLEANUP_S
     if timed_out:
-        _kill_unit(unit, deadline)
+        _kill_unit(unit, wait_until)
     elif proc.returncode != 0 and "Running as unit:" not in err:
         # systemd-run never started it: there is no unit to wait for
         return Result(UNIT_NOT_STARTED, "", f"{SYSTEMD_RUN}: the unit did not start")
-    if client_stuck or not _await_empty(unit, deadline):
+    if client_stuck or not _await_empty(unit, wait_until):
         return Result(UNIT_NOT_EMPTY, "", f"{unit}: still running after being killed")
-    sigkilled = _main_was_sigkilled(unit, time.monotonic() + CALL_CAP_S)
-    _forget(unit, time.monotonic() + CALL_CAP_S)
+    now = time.monotonic()
+    sigkilled = _main_was_sigkilled(unit, min(end - CLEANUP_S, now + METADATA_S))  # unreadable: not "killed"
+    now = time.monotonic()
+    _forget(unit, min(end, now + CLEANUP_S))  # best effort, inside what is left of the one deadline
     if timed_out or sigkilled:
         return Result(124, "", f"{argv[0]}: no answer in {timeout} s")
     return Result(proc.returncode, out, err)
