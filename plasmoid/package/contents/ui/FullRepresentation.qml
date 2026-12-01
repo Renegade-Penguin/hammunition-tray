@@ -411,6 +411,56 @@ PlasmaExtras.Representation {
                 text: root.radiosError
             }
 
+            // The Modem group: shown only when ModemManager lists a modem or
+            // lists none while a Quectel device is on the USB bus. One button,
+            // Reset modem, through pkexec; what it said is shown under it.
+            // controlslogic.js has every rule and sentence.
+            Kirigami.Separator {
+                Layout.fillWidth: true
+                visible: !root.helperMissing && Controls.modemVisible(root.modemRow)
+            }
+
+            PlasmaExtras.Heading {
+                Layout.fillWidth: true
+                visible: !root.helperMissing && Controls.modemVisible(root.modemRow)
+                level: 5
+                text: Controls.modemStrings(root.tr).group_modem
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                visible: !root.helperMissing && Controls.modemVisible(root.modemRow)
+                spacing: Kirigami.Units.smallSpacing
+
+                PlasmaComponents.Label {
+                    Layout.fillWidth: true
+                    elide: Text.ElideRight
+                    text: root.modemRow === null ? "" : Controls.modemLabel(root.modemRow, root.tr)
+                }
+
+                PlasmaComponents.Button {
+                    text: root.acting ? Controls.modemStrings(root.tr).modem_resetting : Controls.modemStrings(root.tr).modem_reset
+                    enabled: Controls.modemResetEnabled(root.modemRow, root.acting)
+                    onClicked: root.resetModem()
+                }
+            }
+
+            PlasmaComponents.Label {
+                Layout.fillWidth: true
+                visible: !root.helperMissing && root.modemMessage !== ""
+                wrapMode: Text.WordWrap
+                color: root.modemMessageIsError ? Kirigami.Theme.negativeTextColor : Kirigami.Theme.textColor
+                text: root.modemMessage
+            }
+
+            PlasmaComponents.Label {
+                Layout.fillWidth: true
+                visible: !root.helperMissing && root.modemError !== ""
+                wrapMode: Text.WordWrap
+                color: Kirigami.Theme.negativeTextColor
+                text: root.modemError
+            }
+
             // The Uplink group: which link owns the default routes. Auto is
             // Ethernet, then Wi-Fi, then cellular; Network Repair puts cellular on
             // top for an emergency or a diagnosis, until it expires. Network Repair

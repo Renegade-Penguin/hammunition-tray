@@ -36,22 +36,26 @@ class Result:
 Runner = Callable[[Sequence[str]], Result]
 
 
-def _real(argv: Sequence[str]) -> Result:
-    env = {**os.environ, "LC_ALL": "C", "LANG": "C"}
+LONG_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "LANG": "C"}
+"""The whole environment of a long, privileged run: three words, nothing copied."""
+
+
+def _real(argv: Sequence[str], timeout: int = TIMEOUT_S, *, clean_env: bool = False) -> Result:
+    env = dict(LONG_ENV) if clean_env else {**os.environ, "LC_ALL": "C", "LANG": "C"}
     try:
         done = subprocess.run(
             list(argv),
             capture_output=True,
             text=True,
             check=False,
-            timeout=TIMEOUT_S,
+            timeout=timeout,
             env=env,
             stdin=subprocess.DEVNULL,
         )
     except FileNotFoundError:
         return Result(127, "", f"{argv[0]}: command not found")
     except subprocess.TimeoutExpired:
-        return Result(124, "", f"{argv[0]}: no answer in {TIMEOUT_S} s")
+        return Result(124, "", f"{argv[0]}: no answer in {timeout} s")
     except OSError as exc:
         return Result(126, "", f"{argv[0]}: {exc}")
     return Result(done.returncode, done.stdout, done.stderr)
@@ -66,5 +70,10 @@ def set_runner(runner: Runner | None) -> None:
     _runner = runner or _real
 
 
-def run(argv: Sequence[str]) -> Result:
+def run(argv: Sequence[str], *, timeout: int | None = None) -> Result:
+    """Run ``argv``. ``timeout`` (seconds) is only for the one verb that waits
+    on a long recovery: it also scrubs the environment to :data:`LONG_ENV`. A
+    test's fake sees the argv alone, as for every other command."""
+    if timeout is not None and _runner is _real:
+        return _real(tuple(argv), timeout, clean_env=True)
     return _runner(tuple(argv))

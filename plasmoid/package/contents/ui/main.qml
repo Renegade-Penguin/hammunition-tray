@@ -79,6 +79,17 @@ PlasmoidItem {
     property bool radiosUnsupported: false
     property string radiosError: ""
 
+    // The Modem group (`modem state`, controlslogic.js): the row its poll
+    // returned (null until the first answer, and again for a helper without
+    // the verb), its own error, and what the last Reset modem said. A reset
+    // is one pkexec run; `acting` keeps every control disabled while it
+    // runs, so a second click cannot start a second one (the helper refuses
+    // one too).
+    property var modemRow: null
+    property string modemError: ""
+    property string modemMessage: ""
+    property bool modemMessageIsError: false
+
     // The Uplink control (`uplink state`, controlslogic.js): the row its poll
     // returned (null until the first answer), a flag for a helper without the
     // verb, and its own error. `uplinkDuration` is how long the next Cell
@@ -214,6 +225,7 @@ PlasmoidItem {
         startPoll("services", helper + " services state");
         startPoll("radios", helper + " radio state");
         startPoll("uplink", helper + " uplink state");
+        exec.run(helper + " modem state");
     }
 
     // The epoch a services or radios poll started in, unless one is already
@@ -303,6 +315,20 @@ PlasmoidItem {
             return;
         }
         runControl(words, Controls.radioPending(row.name, on));
+    }
+
+    // Reset modem: the one fixed `modem reset`, through the same polkit action
+    // as park and wake. Nothing but the two paths is on the line.
+    function resetModem() {
+        if (acting) return;
+        const row = modemRow;
+        if (!Controls.modemResetEnabled(row, acting)) return;
+        acting = true;
+        lastError = "";
+        actionError = "";
+        modemMessage = "";
+        modemMessageIsError = false;
+        exec.run(Controls.modemResetArgv("/usr/bin/pkexec", helper).join(" "));
     }
 
     // Uplink: Auto or Network Repair, always direct (the manager runs as the user,
@@ -405,6 +431,28 @@ PlasmoidItem {
                 timeState = out.state;
                 timeUnsupported = out.unsupported;
             }
+            return;
+        }
+
+        if (kind === "modem") {
+            const out = Controls.pollOutcome("modem", code, stdout, stderr, root.tr);
+            modemError = out.error;
+            if (out.keep) return;
+            // No helper, or one without the verb: the group is not shown.
+            const nextModem = out.doc;
+            if (!Controls.sameRows(modemRow, nextModem))
+                modemRow = nextModem;
+            return;
+        }
+
+        if (kind === "modem_reset") {
+            // The helper's own outcome line, read against a closed list
+            // (controlslogic.js). A dismissed prompt says nothing.
+            acting = false;
+            const said = Controls.modemResetMessage(code, stdout, stderr, root.tr);
+            modemMessage = said.message;
+            modemMessageIsError = said.error;
+            refresh();
             return;
         }
 

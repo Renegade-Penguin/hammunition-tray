@@ -37,7 +37,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from hammunition_devctl import CONTRACT, radio, services, uplink
+from hammunition_devctl import CONTRACT, modem, radio, services, uplink
 from hammunition_devctl.bus import match_devices, read_usb_bus
 from hammunition_devctl.devices import Source, load_devices
 from hammunition_devctl.engine import engine_importable_as_root
@@ -436,6 +436,21 @@ def _radio_switch(state: str, name: str) -> int:
     return code
 
 
+def _modem_state() -> int:
+    print(json.dumps(modem.read_modem()))
+    return EXIT_OK
+
+
+def _modem_reset() -> int:
+    refused = _needs_root("modem reset")
+    if refused is not None:
+        return refused
+    code, problems = modem.reset()
+    for problem in problems:
+        print(f"error: {problem}", file=sys.stderr)
+    return code
+
+
 def _uplink_state() -> int:
     print(json.dumps(uplink.read_uplink()))
     return EXIT_OK
@@ -586,6 +601,10 @@ def main(argv: list[str] | None = None) -> int:
     for state_name in ("on", "off"):
         p_rad = radio_sub.add_parser(state_name, help=f"turn a radio {state_name}")
         p_rad.add_argument("name", choices=radio.NAMES)
+    p_modem = sub.add_parser("modem", help="the cellular modem: state, reset")
+    modem_sub = p_modem.add_subparsers(dest="modem_verb", required=True)
+    modem_sub.add_parser("state", help="JSON: detected, not-detected, absent or unknown")
+    modem_sub.add_parser("reset", help="run the recovery ladder once (root, one fixed command)")
     p_uplink = sub.add_parser("uplink", help="which link owns the default routes: state, auto, cell-first")
     uplink_sub = p_uplink.add_subparsers(dest="uplink_verb", required=True)
     uplink_sub.add_parser("state", help="JSON: the mode, the owner and when cell-first ends")
@@ -625,6 +644,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.radio_verb == "state":
             return _radio_state()
         return _radio_switch(args.radio_verb, args.name)
+    if args.verb == "modem":
+        if args.modem_verb == "state":
+            return _modem_state()
+        return _modem_reset()
     if args.verb == "uplink":
         if args.uplink_verb == "state":
             return _uplink_state()

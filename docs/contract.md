@@ -69,6 +69,8 @@ not change the exit code.
 | `radio state` | no |
 | `radio on\|off wwan\|wifi\|bluetooth` | no |
 | `uplink state` | no |
+| `modem state` | no |
+| `modem reset` | **yes** |
 | `uplink auto`, `uplink cell-first [--for DURATION]` | no (the manager runs as the caller; never pkexec or sudo) |
 | `park NAME[@ADDR] [--until-reboot]`, `wake NAME[@ADDR]` | **yes** |
 | `linger on\|off` | **yes** |
@@ -246,6 +248,41 @@ session do it). Fixed argv per radio, nothing else is ever run:
 rfkill is never written. The result is read back with the same reads as
 `radio state`; a mismatch is exit 1 `unverified:`. A radio whose tool is
 absent is exit 2. stdout is empty on success.
+
+### `modem state`
+
+Argv `modem state`. No pkexec. stdout, one document:
+
+```json
+{"kind": "modem", "version": 1, "state": "not-detected", "detail": "..."}
+```
+
+`state` is `detected` (`mmcli -L` lists a modem), `not-detected` (it lists
+none while a USB device with vendor id `2c7c` is present in sysfs, matched by
+id and never by bus path), `absent` (neither), or `unknown` (`mmcli` is
+missing or fails: nothing is offered). `detail` is a fixed sentence.
+
+### `modem reset`
+
+Argv `modem reset`, nothing after it. pkexec; without root it exits 2. Runs
+one fixed command, `/usr/bin/timeout 300 /usr/local/libexec/quectel-usbnet
+recover --yes`, under the lock the resume hook uses, and only when that file
+is a regular file owned by root that only root can write, in a directory that
+only root can write. Always exactly one stdout line, `outcome: NAME` (`recovered`
+adds ` rung=1|2|3|4|4b|5|none`), and:
+
+| outcome | exit | meaning |
+|---|---|---|
+| `recovered` | 0 | the tool reports a modem listed and the device usable |
+| `still-down` | 1 | not recovered, the device is still on the USB bus |
+| `power-cycle` | 1 | not recovered, no Quectel device is on the bus: only a full power cycle is left |
+| `timeout` | 1 | stopped after 300 seconds |
+| `tool-missing` | 2 | the recovery tool is not installed |
+| `unsafe` | 2 | the tool or the lock file failed the ownership test |
+| `busy` | 2 | a recovery is already running |
+
+The tool's own output is never passed on. Exit 2 also puts `error: ...` on
+stderr. This is the one verb whose stdout is not empty on exit 1 and 2.
 
 ### `uplink state`
 
