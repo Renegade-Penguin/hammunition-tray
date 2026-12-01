@@ -534,8 +534,16 @@ def test_a_descendant_that_leaves_the_process_group_is_dead_before_the_lock_is_r
     monkeypatch.setattr(run_mod, "ROOT_UID", os.getuid())
     _usb(world, "1-4", "2c7c")
     set_runner(None)
+    seen: list[Result] = []
+    real_run = modem.run
+
+    def recording(*a: object, **k: object) -> Result:
+        seen.append(real_run(*a, **k))  # type: ignore[arg-type]
+        return seen[-1]
+
+    monkeypatch.setattr(modem, "run", recording)
     code, out, _ = _reset(as_root, capsys)
-    assert (code, out) == (1, "outcome: timeout\n")
+    assert (code, out) == (1, "outcome: timeout\n"), f"the runner said {seen!r}"
     # reset() has returned, so the lock is closed: the escaped child must already be gone
     assert not real._alive(int(pidfile.read_text()))
     fd = os.open(modem.LOCK, os.O_WRONLY)
@@ -543,3 +551,170 @@ def test_a_descendant_that_leaves_the_process_group_is_dead_before_the_lock_is_r
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     finally:
         os.close(fd)
+
+
+# --- the kill wording, whatever systemd version said it ----------------------------
+
+
+@pytest.mark.parametrize(
+    ("code", "stderr", "outcome"),
+    [
+        (255, "Main processes terminated with: code=killed, status=9/KILL\n", "timeout"),
+        (255, "Main processes terminated with: code=killed/status=KILL\n", "timeout"),
+        (1, "Main processes terminated with: code=killed, status=9/KILL\n", "timeout"),
+        (124, "", "timeout"),
+        (255, "Main processes terminated with: code=exited, status=255\n", "still-down"),
+        (1, "Main processes terminated with: code=killed, status=15/TERM\n", "still-down"),
+    ],
+)
+def test_a_sigkilled_unit_reads_as_a_timeout_whatever_the_exit_status_or_wording(
+    world: dict[str, Path],
+    as_root: None,
+    capsys: pytest.CaptureFixture[str],
+    code: int,
+    stderr: str,
+    outcome: str,
+) -> None:
+    _usb(world, "1-4", "2c7c")
+    set_runner(FakeRunner({_argv(world): Result(code, "", stderr)}))
+    assert _reset(as_root, capsys)[1] == f"outcome: {outcome}\n"
+
+
+# --- the lock and the unit, with stand-in systemd programs (no systemd needed) ------
+
+
+def _stand_ins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A systemd-run that hangs and a systemctl whose unit stays active until
+    ``stopped`` exists. Everything in run.py and modem.py is the real code."""
+    from hammunition_devctl import run as run_mod
+
+    d = tmp_path / "standin"
+    d.mkdir()
+    srun = d / "systemd-run"
+    srun.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$@" > {d}/run.argv\n'
+        f"env > {d}/run.env\n"
+        "echo 'Running as unit: stand-in.service' >&2\n"
+        "exec sleep 600\n"
+    )
+    sctl = d / "systemctl"
+    sctl.write_text(
+        "#!/bin/sh\n"
+        f'echo "$*" >> {d}/ctl.log\n'
+        'case "$1" in\n'
+        f'  is-active) if [ -e {d}/stopped ]; then echo inactive; exit 3; else echo active; fi ;;\n'
+        "esac\n"
+    )
+    for f in (srun, sctl):
+        f.chmod(0o755)
+    monkeypatch.setattr(run_mod, "SYSTEMD_RUN", str(srun))
+    monkeypatch.setattr(run_mod, "SYSTEMCTL", str(sctl))
+    monkeypatch.setattr(run_mod, "POLL_S", 0.05)
+    monkeypatch.setattr(run_mod, "RETRY_KILL_EVERY", 4)
+    monkeypatch.setattr(modem, "TIMEOUT_S", 1)
+    monkeypatch.setattr(modem, "KILL_AFTER_S", 0)
+    monkeypatch.setattr(modem, "GRACE_S", 0)
+    return d
+
+
+def _lock_held() -> bool:
+    fd = os.open(modem.LOCK, os.O_WRONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
+def test_the_lock_stays_held_while_the_unit_is_still_active_and_is_let_go_after(
+    world: dict[str, Path],
+    as_root: None,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import threading
+    import time
+
+    from hammunition_devctl import run as run_mod
+
+    d = _stand_ins(tmp_path, monkeypatch)
+    monkeypatch.setattr(run_mod, "EMPTY_WAIT_S", 0.3)  # the old, short wait
+    monkeypatch.setattr(run_mod, "BACKSTOP_WAIT_S", 20.0)
+    _usb(world, "1-4", "2c7c")
+    set_runner(None)
+    held_while_active: list[bool] = []
+
+    def watcher() -> None:
+        time.sleep(1.5)  # long past EMPTY_WAIT_S, with the unit still "active"
+        held_while_active.append(_lock_held())
+        (d / "stopped").write_text("")
+
+    t = threading.Thread(target=watcher)
+    t.start()
+    code, out, _ = _reset(as_root, capsys)
+    t.join()
+    assert held_while_active == [True], "the lock was let go with the unit still active"
+    assert (code, out) == (1, "outcome: timeout\n")
+    assert not _lock_held()
+    kills = [x for x in (d / "ctl.log").read_text().splitlines() if x.startswith("kill")]
+    assert len(kills) >= 3, "the kill is retried while the unit stays active"
+    assert all("--signal=SIGKILL" in k and "hammunition-modem-reset.service" in k for k in kills)
+
+
+def test_a_unit_that_never_empties_is_stuck_after_the_bounded_wait_with_the_lock_held_until_then(
+    world: dict[str, Path],
+    as_root: None,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import threading
+    import time
+
+    from hammunition_devctl import run as run_mod
+
+    _stand_ins(tmp_path, monkeypatch)
+    monkeypatch.setattr(run_mod, "EMPTY_WAIT_S", 0.3)
+    monkeypatch.setattr(run_mod, "BACKSTOP_WAIT_S", 1.5)
+    _usb(world, "1-4", "2c7c")
+    set_runner(None)
+    held: list[bool] = []
+    t = threading.Thread(target=lambda: (time.sleep(2.0), held.append(_lock_held())))
+    t.start()
+    started = time.monotonic()
+    code, out, _ = _reset(as_root, capsys)
+    t.join()
+    assert (code, out) == (1, "outcome: stuck\n")
+    assert held == [True], "past the old wait the lock was already gone"
+    assert time.monotonic() - started < 15, "the wait is bounded"
+
+
+def test_the_service_is_started_with_only_the_two_fixed_environment_words(
+    world: dict[str, Path],
+    as_root: None,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from hammunition_devctl import run as run_mod
+
+    d = _stand_ins(tmp_path, monkeypatch)
+    monkeypatch.setattr(run_mod, "EMPTY_WAIT_S", 0.3)
+    monkeypatch.setattr(run_mod, "BACKSTOP_WAIT_S", 0.3)
+    monkeypatch.setenv("SECRET_TOKEN", "hunter2")
+    monkeypatch.setenv("LD_PRELOAD", "/nonexistent.so")
+    _usb(world, "1-4", "2c7c")
+    set_runner(None)
+    _reset(as_root, capsys)
+    argv = (d / "run.argv").read_text().splitlines()
+    assert [a for a in argv if a.startswith(("--setenv", "-E", "--property=Environment", "--property=PassEnvironment", "--property=UnsetEnvironment"))] == [
+        "--setenv=LC_ALL=C",
+        "--setenv=LANG=C",
+    ]
+    env = dict(line.partition("=")[::2] for line in (d / "run.env").read_text().splitlines())
+    assert "SECRET_TOKEN" not in env and "LD_PRELOAD" not in env
+    assert set(env) <= {"PATH", "LC_ALL", "LANG", "PWD", "SHLVL", "_", "OLDPWD"}

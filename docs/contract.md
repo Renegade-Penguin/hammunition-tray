@@ -284,7 +284,7 @@ adds ` rung=1|2|3|4|4b|5|none`), and:
 | `unsafe` | 2 | the tool or the lock file failed the ownership test |
 | `busy` | 2 | a recovery is already running |
 | `no-containment` | 2 | this system cannot run the recovery in its own systemd unit (systemd is not init, or the unit would not start); nothing was run |
-| `stuck` | 1 | the recovery was stopped but its unit was not seen empty in time |
+| `stuck` | 1 | the unit was killed repeatedly but was not seen stopped within about two minutes; the lock is let go, and systemd's refusal to start a second unit of the same name is what stops an overlap |
 
 The tool's own output is never passed on. Exit 2 also puts `error: ...` on
 stderr. This is the one verb whose stdout is not empty on exit 1 and 2.

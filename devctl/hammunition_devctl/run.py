@@ -51,7 +51,15 @@ CLIENT_ENV_EXTRA: dict[str, str] = {}
 """What the test's user manager needs to be found. Empty in production."""
 ROOT_UID = 0
 EMPTY_WAIT_S = 30.0
-"""How long a killed unit gets to disappear before the call says it did not."""
+"""How long a killed unit gets to disappear before the call keeps trying."""
+BACKSTOP_WAIT_S = 90.0
+"""Then how much longer it keeps killing and looking: past the moment the
+unit's own ``RuntimeMaxSec`` (the deadline plus 60 s) must have stopped it.
+Only after both is a unit called not empty, and the lock is let go."""
+POLL_S = 0.25
+RETRY_KILL_EVERY = 8
+"""A new kill every this many polls while the unit is still active."""
+RUNTIME_BACKSTOP_S = 60
 UNIT_NOT_STARTED = 190
 """The unit never started (no systemd, a name already in use, a refused start).
 Not a code any recovery tool returns; the command did not run."""
@@ -107,6 +115,20 @@ def _unit_empty(unit: str, wait: float = 0.0) -> bool:
         time.sleep(0.25)
 
 
+def _await_empty(unit: str) -> bool:
+    """Look until ``unit`` is inactive, killing it again every few looks, for
+    at most ``EMPTY_WAIT_S + BACKSTOP_WAIT_S`` (an iteration cap, not a clock
+    alone). The caller holds the recovery lock the whole time."""
+    looks = int((EMPTY_WAIT_S + BACKSTOP_WAIT_S) / POLL_S) + 1
+    for look in range(looks):
+        if _unit_empty(unit):
+            return True
+        if look % RETRY_KILL_EVERY == RETRY_KILL_EVERY - 1:
+            _kill_unit(unit)
+        time.sleep(POLL_S)
+    return _unit_empty(unit)
+
+
 def _kill_unit(unit: str) -> None:
     _systemctl("kill", "--kill-whom=all", "--signal=SIGKILL", f"{unit}.service")
 
@@ -131,7 +153,7 @@ def _contained(argv: Sequence[str], timeout: int, unit: str) -> Result:
         "--property=KillMode=control-group",
         "--property=SendSIGKILL=yes",
         "--property=TimeoutStopSec=10",
-        f"--property=RuntimeMaxSec={timeout + 60}",  # a backstop if this process dies; the kill below comes first
+        f"--property=RuntimeMaxSec={timeout + RUNTIME_BACKSTOP_S}",  # a backstop if this process dies; the kill below comes first
         "--setenv=LC_ALL=C",
         "--setenv=LANG=C",
         "--",
@@ -169,7 +191,7 @@ def _contained(argv: Sequence[str], timeout: int, unit: str) -> Result:
     elif proc.returncode != 0 and "Running as unit:" not in err:
         # systemd-run never started it: there is no unit to wait for
         return Result(UNIT_NOT_STARTED, "", f"{SYSTEMD_RUN}: the unit did not start")
-    if not _unit_empty(unit, EMPTY_WAIT_S):
+    if not _await_empty(unit):
         return Result(UNIT_NOT_EMPTY, "", f"{unit}: still running after being killed")
     if timed_out:
         return Result(124, "", f"{argv[0]}: no answer in {timeout} s")
