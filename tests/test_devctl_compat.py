@@ -162,6 +162,26 @@ def test_every_uplink_argv_the_qt_tray_builds_is_accepted_by_this_helper(
     assert all(uplink.valid_duration(d) for d, _ in controls.UPLINK_DURATIONS)
 
 
+def test_every_modem_argv_the_qt_tray_builds_is_accepted_by_this_helper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The tray's two modem commands, parsed by the helper's parser; the verbs
+    themselves are stubbed."""
+    sys.path.insert(0, str(ROOT / "qt"))
+    from hammunition_tray_qt import logic
+
+    seen: list[str] = []
+    monkeypatch.setattr(devctl, "_modem_state", lambda: seen.append("state") or 0)
+    monkeypatch.setattr(devctl, "_modem_reset", lambda: seen.append("reset") or 0)
+    poll = logic.modem_poll_argv()
+    reset = logic.modem_reset_argv()
+    assert poll[0] == logic.HELPER and reset[0] == logic.PKEXEC
+    assert reset[1][0] == logic.HELPER
+    assert main(list(poll[1])) == 0
+    assert main(list(reset[1][1:])) == 0
+    assert seen == ["state", "reset"]
+
+
 def test_the_applet_names_only_verbs_the_helper_still_has() -> None:
     qml = (ROOT / "plasmoid/package/contents/ui/main.qml").read_text()
     verbs = set(re.findall(r'helper \+ " ([a-z]+)', qml))

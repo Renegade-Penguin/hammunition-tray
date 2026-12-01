@@ -77,6 +77,37 @@ REPAIR_LABEL = "Network Repair"
 UPLINK_CONFIRM_YES = "Use mobile data"
 UPLINK_CONFIRM_NO = "Cancel"
 
+# The Modem group (`modem state`, `pkexec modem reset`), restated in
+# controlslogic.js's modemStrings. A table of its own, as there: the parity
+# test holds it equal to the applet's.
+MODEM_STRINGS: dict[str, str] = {
+    "group_modem": "Modem",
+    "modem_reset": "Reset modem",
+    "modem_resetting": "Resetting modem…",
+    "modem_read_error": "Could not read the modem state",
+    "modem_parse_error": "Could not parse the modem state",
+}
+MODEM_NOT_DETECTED = "Modem not detected"
+MODEM_DETECTED = "Modem detected"
+NO_CLEAR_ANSWER = "The modem reset gave no clear answer."
+# What each outcome of `modem reset` says. The helper prints `outcome: NAME`
+# (and for recovered ` rung=R`); this list is the whole of what is ever shown.
+MODEM_OUTCOME_MESSAGES = {
+    "still-down": "The modem is still down. Try again, or restart the computer.",
+    "power-cycle": "The modem is gone from the USB bus. A full power cycle is needed: shut down, wait a minute, start again.",
+    "timeout": "The reset took too long and was stopped. The modem may still be down.",
+    "tool-missing": "Modem reset is not set up: quectel-usbnet's recovery tool is not installed.",
+    "unsafe": "Modem reset was refused: the recovery tool is not a root-owned file only root can write.",
+    "busy": "A modem reset is already running.",
+    "no-containment": "Modem reset could not start: this system cannot run it safely contained.",
+    "stuck": "The reset was stopped, but something it started is still running. Wait a minute before trying again.",
+}
+MODEM_RECOVERED = "Modem recovered"
+MODEM_RECOVERED_AT = "Modem recovered (recovery step %s)"
+MODEM_STATES = ("detected", "not-detected", "absent", "unknown")
+MODEM_RUNGS = ("1", "2", "3", "4", "4b", "5", "none")
+_MODEM_OUTCOME_LINE = re.compile(r"outcome: ([a-z-]+)(?: rung=(\w+))?", re.ASCII)
+
 # Every fixed sentence, by name, so the parity test can compare them all.
 STRINGS: dict[str, str] = {
     "heading": HEADING,
@@ -187,6 +218,14 @@ class UplinkRow:
     until: str | None
     detail: str
     switching: bool = False
+
+
+@dataclass(frozen=True)
+class ModemRow:
+    """``modem state``: one of :data:`MODEM_STATES`, and a fixed sentence."""
+
+    state: str
+    detail: str
 
 
 # -- parsing ---------------------------------------------------------------
@@ -312,13 +351,20 @@ def parse_uplink(stdout: str) -> UplinkRow:
     )
 
 
+def parse_modem(stdout: str) -> ModemRow:
+    doc = _document(stdout, "modem")
+    state = _text(doc, "state")
+    # A state a newer helper might add reads as unknown, which offers nothing.
+    return ModemRow(state if state in MODEM_STATES else "unknown", _text(doc, "detail"))
+
+
 @dataclass(frozen=True)
 class GroupOutcome:
     """What one poll means. ``doc`` is a ServicesDoc, a tuple of RadioRow, an
-    UplinkRow, or None. ``keep`` is true when the last good rows should stay on screen
+    UplinkRow, a ModemRow, or None. ``keep`` is true when the last good rows should stay on screen
     (a failed read, as the device list does)."""
 
-    doc: ServicesDoc | tuple[RadioRow, ...] | UplinkRow | None = None
+    doc: ServicesDoc | tuple[RadioRow, ...] | UplinkRow | ModemRow | None = None
     unsupported: bool = False
     error: str = ""
     keep: bool = False
@@ -332,12 +378,13 @@ def _argparse_refusal(stderr: str) -> bool:
 def poll_outcome(
     kind: str, started: bool, crashed: bool, code: int, stdout: str, stderr: str
 ) -> GroupOutcome:
-    if kind not in ("services", "radios", "uplink"):
+    if kind not in ("services", "radios", "uplink", "modem"):
         raise ValueError(f"no such group {kind!r}")
     read_error, parse_error = {
         "services": (SERVICES_READ_ERROR, SERVICES_PARSE_ERROR),
         "radios": (RADIOS_READ_ERROR, RADIOS_PARSE_ERROR),
         "uplink": (UPLINK_READ_ERROR, UPLINK_PARSE_ERROR),
+        "modem": (MODEM_STRINGS["modem_read_error"], MODEM_STRINGS["modem_parse_error"]),
     }[kind]
     # Not there at all: the device poll says so in its own words, and the
     # groups are hidden with it.
@@ -353,11 +400,13 @@ def poll_outcome(
     if crashed or code != 0:
         return GroupOutcome(error=stderr.strip() or read_error, keep=True)
     try:
-        doc: ServicesDoc | tuple[RadioRow, ...] | UplinkRow
+        doc: ServicesDoc | tuple[RadioRow, ...] | UplinkRow | ModemRow
         if kind == "services":
             doc = parse_services(stdout.strip())
         elif kind == "radios":
             doc = parse_radios(stdout.strip())
+        elif kind == "modem":
+            doc = parse_modem(stdout.strip())
         else:
             doc = parse_uplink(stdout.strip())
         # Parsed once already, so this cannot fail.
@@ -383,6 +432,11 @@ def radios_poll_argv(helper: str) -> tuple[str, list[str]]:
 def uplink_poll_argv(helper: str) -> tuple[str, list[str]]:
     # No pkexec, no sudo: the link-priority manager runs as the user.
     return helper, ["uplink", "state"]
+
+
+def modem_poll_argv(helper: str) -> tuple[str, list[str]]:
+    # No pkexec: reading ModemManager and sysfs needs no privilege.
+    return helper, ["modem", "state"]
 
 
 # -- the rules, and the words ------------------------------------------------
@@ -447,6 +501,43 @@ def radio_verb(row: RadioRow) -> str:
 
 def radio_enabled(row: RadioRow, acting: bool) -> bool:
     return not acting and row.present and row.name in RADIO_NAMES
+
+
+def modem_visible(row: ModemRow | None) -> bool:
+    """The group shows only when the modem is there or should be: ModemManager
+    lists one, or lists none while a Quectel device is on the USB bus."""
+    return row is not None and row.state in ("detected", "not-detected")
+
+
+def modem_label(row: ModemRow) -> str:
+    return MODEM_NOT_DETECTED if row.state == "not-detected" else MODEM_DETECTED
+
+
+def modem_reset_enabled(row: ModemRow | None, acting: bool) -> bool:
+    return not acting and modem_visible(row)
+
+
+def modem_reset_message(code: int, stdout: str, stderr: str) -> tuple[str, bool]:
+    """What a finished ``pkexec HELPER modem reset`` says, as ``(message,
+    is_error)``. The helper's one stdout line is read against a closed list and
+    its words are never shown. pkexec's own 126 (prompt dismissed) and 127
+    (refused) say nothing. A run that printed no outcome shows the helper's
+    first stderr line, or the exit code, or that it gave no clear answer."""
+    if code in (126, 127):
+        return "", False
+    first = stdout.split("\n")[0].strip()
+    found = _MODEM_OUTCOME_LINE.fullmatch(first)
+    if found is None:
+        why = direct_error(True, False, code, stderr)
+        return (why if why != "" else NO_CLEAR_ANSWER), True
+    outcome, rung = found.group(1), found.group(2)
+    if outcome == "recovered":
+        if rung is not None and rung != "none" and rung in MODEM_RUNGS:
+            return MODEM_RECOVERED_AT % rung, False
+        return MODEM_RECOVERED, False
+    if outcome in MODEM_OUTCOME_MESSAGES:
+        return MODEM_OUTCOME_MESSAGES[outcome], True
+    return NO_CLEAR_ANSWER, True
 
 
 def uplink_mode_label(mode: str) -> str:
@@ -566,6 +657,11 @@ def uplink_argv(helper: str, mode: str, duration: str) -> tuple[str, list[str]]:
     if mode == "auto":
         return helper, ["uplink", "auto"]
     return helper, ["uplink", "cell-first", "--for", duration]
+
+
+def modem_reset_argv(pkexec: str, helper: str) -> tuple[str, list[str]]:
+    """Always through pkexec by its path, and nothing else on the line."""
+    return pkexec, [helper, "modem", "reset"]
 
 
 def direct_error(started: bool, crashed: bool, code: int, stderr: str) -> str:

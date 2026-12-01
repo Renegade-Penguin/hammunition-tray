@@ -120,6 +120,7 @@ class Tray(QObject):
         self._services_polling = False
         self._radios_polling = False
         self._uplink_polling = False
+        self._modem_polling = False
         self._model: list[MenuEntry] | None = None
 
         self.menu = QMenu()
@@ -146,12 +147,13 @@ class Tray(QObject):
     # -- polling ---------------------------------------------------------
 
     def refresh(self) -> None:
-        # All five documents on every tick, each with its own guard.
+        # All six documents on every tick, each with its own guard.
         self._refresh_time()
         self._refresh_devices()
         self._refresh_services()
         self._refresh_radios()
         self._refresh_uplink()
+        self._refresh_modem()
 
     def _refresh_services(self) -> None:
         if self._services_polling:
@@ -214,6 +216,18 @@ class Tray(QObject):
         self._render()
         if started != self.state.epoch:
             self._refresh_uplink()
+
+    def _refresh_modem(self) -> None:
+        if self._modem_polling:
+            return
+        self._modem_polling = True
+        program, args = logic.modem_poll_argv()
+        self.runner.run(program, args, self._modem_polled, timeout_ms=POLL_TIMEOUT_MS)
+
+    def _modem_polled(self, result: ProcResult) -> None:
+        self._modem_polling = False
+        self.state = logic.apply_modem_poll(self.state, result)
+        self._render()
 
     def _refresh_devices(self) -> None:
         if self._polling:
@@ -301,7 +315,26 @@ class Tray(QObject):
             return
         self.act_control(entry)
 
+    def act_modem_reset(self) -> None:
+        """Reset modem: the one fixed `pkexec HELPER modem reset`. Nothing from
+        the menu entry reaches the command."""
+        if self.state.acting or not controls.modem_reset_enabled(self.state.modem, self.state.acting):
+            return
+        program, args = logic.modem_reset_argv()
+        self.state = logic.begin_modem_reset(self.state)
+        self._render(force=True)
+        self.runner.run(program, args, self._modem_reset_done)
+
+    def _modem_reset_done(self, result: ProcResult) -> None:
+        desktop = os.environ.get("XDG_CURRENT_DESKTOP", "")
+        self.state = logic.apply_modem_reset(self.state, result, desktop)
+        self._render(force=True)
+        self.refresh()
+
     def act(self, entry: MenuEntry) -> None:
+        if entry.kind == "modem-reset":
+            self.act_modem_reset()
+            return
         if entry.kind in ("uplink-mode", "uplink-duration", "repair"):
             self.act_uplink(entry)
             return
@@ -378,7 +411,7 @@ class Tray(QObject):
                 action.setChecked(bool(entry.checked))
             if entry.kind in (
                 "toggle", "forget", "mode", "service-run", "service-login", "radio", "uplink-mode",
-                "uplink-duration", "repair",
+                "uplink-duration", "repair", "modem-reset",
             ):
                 action.triggered.connect(lambda _=False, e=entry: self.act(e))
             elif entry.kind == "quit":

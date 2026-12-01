@@ -32,8 +32,11 @@ HELPER = "/usr/local/libexec/hammunition-devctl"
 PKEXEC = "/usr/bin/pkexec"
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from controls_fixtures import RADIOS, RADIOS_POLLS, SERVICES, SERVICES_POLLS, UPLINK_POLLS, UPLINKS  # noqa: E402
+from controls_fixtures import MODEMS, RADIOS, RADIOS_POLLS, SERVICES, SERVICES_POLLS, UPLINK_POLLS, UPLINKS  # noqa: E402
 from time_fixtures import POLLS, STATES  # noqa: E402
+from dataclasses import replace  # noqa: E402
+
+from hammunition_tray_qt.logic import ProcResult  # noqa: E402
 
 
 def _time_ok(row=None):
@@ -96,6 +99,7 @@ class FakeRunner:
             "services state": _doc_ok(SERVICES["empty"]),
             "radio state": _doc_ok(RADIOS["empty"]),
             "uplink state": _doc_ok(UPLINKS["auto-wifi"]),
+            "modem state": _doc_ok(MODEMS["absent"]),
         }
         default = defaults.get(key, ProcResult(started=True, stdout="[]"))
         done(self.answers.get(key, default))
@@ -140,7 +144,7 @@ class Smoke(unittest.TestCase):
         self.assertIn("1 device parked", tray.icon.toolTip())
         self.assertFalse(tray.icon.icon().isNull())
 
-    def test_one_tick_asks_for_all_five_documents_with_no_pkexec(self):
+    def test_one_tick_asks_for_all_six_documents_with_no_pkexec(self):
         tray, runner = self.make([row()])
         tray.refresh()
         self.assertEqual(
@@ -151,6 +155,7 @@ class Smoke(unittest.TestCase):
                 (HELPER, ["services", "state"]),
                 (HELPER, ["radio", "state"]),
                 (HELPER, ["uplink", "state"]),
+                (HELPER, ["modem", "state"]),
             ],
         )
 
@@ -461,6 +466,70 @@ class Smoke(unittest.TestCase):
         a = self.action(tray, "Bluetooth")
         self.assertEqual(a.text(), "Bluetooth — not available: bluetoothctl is not installed")
         self.assertFalse(a.isEnabled())
+
+    # -- the Modem group (`modem state`, `pkexec modem reset`) ----------------
+
+    def modem_tray(self, doc="detected"):
+        tray, runner = self.make([row()])
+        runner.answers["modem state"] = _doc_ok(MODEMS[doc])
+        tray.refresh()
+        del runner.calls[:]
+        return tray, runner
+
+    def test_a_detected_modem_shows_its_label_and_a_reset_button(self):
+        tray, _ = self.modem_tray("detected")
+        texts = self.texts(tray)
+        self.assertIn("Modem detected", texts)
+        self.assertTrue(self.action(tray, "Reset modem").isEnabled())
+
+    def test_a_modem_that_is_not_detected_says_so_and_still_offers_the_reset(self):
+        tray, _ = self.modem_tray("not-detected")
+        self.assertIn("Modem not detected", self.texts(tray))
+        self.assertTrue(self.action(tray, "Reset modem").isEnabled())
+
+    def test_no_modem_at_all_shows_no_group(self):
+        tray, _ = self.modem_tray("absent")
+        self.assertNotIn("Modem", self.texts(tray))
+        self.assertFalse([a for a in tray.menu.actions() if a.text().startswith("Reset modem")])
+
+    def test_reset_runs_exactly_pkexec_helper_modem_reset_and_repolls(self):
+        tray, runner = self.modem_tray("not-detected")
+        runner.answers["modem reset"] = ProcResult(started=True, code=0, stdout="outcome: recovered rung=3\n")
+        self.action(tray, "Reset modem").trigger()
+        self.assertEqual(runner.calls[0], (PKEXEC, [HELPER, "modem", "reset"]))
+        self.assertIn((HELPER, ["modem", "state"]), runner.calls[1:])
+        self.assertIn("Modem recovered (recovery step 3)", self.texts(tray))
+
+    def test_each_outcome_is_shown_in_the_menu(self):
+        for name, words in (
+            ("still-down", "still down"),
+            ("power-cycle", "power cycle"),
+            ("tool-missing", "not installed"),
+            ("busy", "already running"),
+        ):
+            tray, runner = self.modem_tray()
+            runner.answers["modem reset"] = ProcResult(started=True, code=1, stdout=f"outcome: {name}\n")
+            self.action(tray, "Reset modem").trigger()
+            self.assertTrue(any(words in t for t in self.texts(tray)), name)
+
+    def test_a_dismissed_prompt_shows_nothing_and_a_second_click_is_not_blocked(self):
+        tray, runner = self.modem_tray()
+        runner.answers["modem reset"] = ProcResult(started=True, code=126, stderr="Dismissed")
+        self.action(tray, "Reset modem").trigger()
+        self.assertEqual(tray.state.modem_message, "")
+        self.assertFalse(tray.state.acting)
+        self.assertTrue(self.action(tray, "Reset modem").isEnabled())
+
+    def test_a_click_while_acting_runs_nothing(self):
+        tray, runner = self.modem_tray()
+        tray.state = replace(tray.state, acting=True)
+        tray.act_modem_reset()
+        self.assertEqual(runner.calls, [])
+
+    def test_a_reset_with_no_modem_row_runs_nothing(self):
+        tray, runner = self.modem_tray("absent")
+        tray.act_modem_reset()
+        self.assertEqual(runner.calls, [])
 
     # -- the Uplink control (helper contract v1, `uplink`) -------------------
 
