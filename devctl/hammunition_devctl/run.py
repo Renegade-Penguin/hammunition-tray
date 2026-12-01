@@ -57,6 +57,10 @@ BACKSTOP_WAIT_S = 90.0
 unit's own ``RuntimeMaxSec`` (the deadline plus 60 s) must have stopped it.
 Only after both is a unit called not empty, and the lock is let go."""
 POLL_S = 0.25
+CALL_CAP_S = 15.0
+"""The most one systemctl call may take, and the time a single read of the unit's record may use."""
+CLIENT_REAP_S = 10.0
+"""How long the killed systemd-run client gets to be reaped and drained."""
 RETRY_KILL_EVERY = 8
 """A new kill every this many polls while the unit is still active."""
 RUNTIME_BACKSTOP_S = 60
@@ -87,14 +91,20 @@ def _manager_env() -> dict[str, str]:
     return {**LONG_ENV, **CLIENT_ENV_EXTRA}
 
 
-def _systemctl(*args: str) -> subprocess.CompletedProcess[str] | None:
+def _systemctl(*args: str, deadline: float) -> subprocess.CompletedProcess[str] | None:
+    """One systemctl call, capped by what is left of ``deadline`` (a
+    ``time.monotonic()`` value) and at most 15 s. No time left, or any failure,
+    is ``None``: the caller treats an unreadable answer as "not yet"."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        return None
     try:
         return subprocess.run(
             [SYSTEMCTL, *MANAGER, *args],
             capture_output=True,
             text=True,
             check=False,
-            timeout=15,
+            timeout=min(CALL_CAP_S, left),
             env=_manager_env(),
             stdin=subprocess.DEVNULL,
         )
@@ -102,35 +112,55 @@ def _systemctl(*args: str) -> subprocess.CompletedProcess[str] | None:
         return None
 
 
-def _unit_empty(unit: str, wait: float = 0.0) -> bool:
-    """True when ``unit`` is no longer active, polled for up to ``wait`` seconds.
-    An unreadable answer is "not empty": never assume the boundary is clear."""
-    deadline = time.monotonic() + wait
+def _unit_empty(unit: str, deadline: float) -> bool:
+    """True when ``unit`` is no longer active. An unreadable answer is "not
+    empty": never assume the boundary is clear."""
+    done = _systemctl("is-active", f"{unit}.service", deadline=deadline)
+    return done is not None and done.stdout.strip() in ("inactive", "unknown", "failed")
+
+
+def _await_empty(unit: str, deadline: float) -> bool:
+    """Look until ``unit`` is inactive, killing it again every few looks, until
+    the one monotonic ``deadline``. Every call and every sleep inside is capped
+    by what remains of it, so the wall-clock bound holds however slow the
+    manager is. The caller holds the recovery lock the whole time."""
+    looks = 0
     while True:
-        done = _systemctl("is-active", f"{unit}.service")
-        if done is not None and done.stdout.strip() in ("inactive", "unknown", "failed"):
+        if _unit_empty(unit, deadline):
             return True
-        if time.monotonic() >= deadline:
+        left = deadline - time.monotonic()
+        if left <= 0:
             return False
-        time.sleep(0.25)
+        looks += 1
+        if looks % RETRY_KILL_EVERY == 0:
+            _kill_unit(unit, deadline)
+        time.sleep(min(POLL_S, max(0.0, deadline - time.monotonic())))
 
 
-def _await_empty(unit: str) -> bool:
-    """Look until ``unit`` is inactive, killing it again every few looks, for
-    at most ``EMPTY_WAIT_S + BACKSTOP_WAIT_S`` (an iteration cap, not a clock
-    alone). The caller holds the recovery lock the whole time."""
-    looks = int((EMPTY_WAIT_S + BACKSTOP_WAIT_S) / POLL_S) + 1
-    for look in range(looks):
-        if _unit_empty(unit):
-            return True
-        if look % RETRY_KILL_EVERY == RETRY_KILL_EVERY - 1:
-            _kill_unit(unit)
-        time.sleep(POLL_S)
-    return _unit_empty(unit)
+def _kill_unit(unit: str, deadline: float) -> None:
+    _systemctl("kill", "--kill-whom=all", "--signal=SIGKILL", f"{unit}.service", deadline=deadline)
 
 
-def _kill_unit(unit: str) -> None:
-    _systemctl("kill", "--kill-whom=all", "--signal=SIGKILL", f"{unit}.service")
+def _main_was_sigkilled(unit: str, deadline: float) -> bool:
+    """Whether the unit's main process died of SIGKILL, from the manager's own
+    record of the unit (``ExecMainCode`` 2 is "killed", ``ExecMainStatus`` the
+    signal). Not from any output: nothing the recovery tool prints can say it.
+    Read before :func:`_forget`, since the record goes with the failed unit."""
+    done = _systemctl(
+        "show", "--property=ExecMainCode", "--property=ExecMainStatus", f"{unit}.service", deadline=deadline
+    )
+    if done is None:
+        return False
+    props = dict(line.partition("=")[::2] for line in done.stdout.splitlines())
+    return props.get("ExecMainCode") == "2" and props.get("ExecMainStatus") == "9"
+
+
+def _forget(unit: str, deadline: float) -> None:
+    """Clear a failed unit's record. The unit is not run with ``--collect``, so
+    a failure stays readable above; this takes it away again, and before a run
+    clears one an earlier, interrupted helper left, which would otherwise
+    refuse the fixed name."""
+    _systemctl("reset-failed", f"{unit}.service", deadline=deadline)
 
 
 def _contained(argv: Sequence[str], timeout: int, unit: str) -> Result:
@@ -138,17 +168,18 @@ def _contained(argv: Sequence[str], timeout: int, unit: str) -> Result:
     words, its whole cgroup killed and seen empty before this returns.
 
     A process group or a session is a boundary a child can leave (``setsid``);
-    a service's cgroup is not. ``systemd-run --wait --collect`` returns after
-    the unit has stopped, and ``KillMode=control-group`` takes everything in it
-    with the main process. On the deadline the unit is killed from outside
-    first. If it is not seen inactive within :data:`EMPTY_WAIT_S` the result is
+    a service's cgroup is not. ``systemd-run --wait`` returns after the unit
+    has stopped, and ``KillMode=control-group`` takes everything in it with the
+    main process. On the deadline the unit is killed from outside first. One
+    monotonic deadline of ``EMPTY_WAIT_S + BACKSTOP_WAIT_S`` then bounds every
+    look, kill and wait; a unit not seen stopped by it is
     :data:`UNIT_NOT_EMPTY`, never a quiet success."""
+    _forget(unit, time.monotonic() + CALL_CAP_S)
     full = [
         SYSTEMD_RUN,
         *MANAGER,
         "--wait",
         "--pipe",
-        "--collect",
         f"--unit={unit}",
         "--property=KillMode=control-group",
         "--property=SendSIGKILL=yes",
@@ -172,28 +203,38 @@ def _contained(argv: Sequence[str], timeout: int, unit: str) -> Result:
     except OSError:
         return Result(UNIT_NOT_STARTED, "", f"{SYSTEMD_RUN}: could not be started")
     timed_out = False
+    client_stuck = False
+    out = err = ""
+    deadline = time.monotonic() + EMPTY_WAIT_S + BACKSTOP_WAIT_S
     try:
         out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
-        _kill_unit(unit)
+        deadline = time.monotonic() + EMPTY_WAIT_S + BACKSTOP_WAIT_S
+        _kill_unit(unit, deadline)
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except OSError:
             proc.kill()
         try:
-            out, err = proc.communicate(timeout=10)
+            proc.communicate(timeout=CLIENT_REAP_S)
         except subprocess.TimeoutExpired:
-            proc.wait()
-            out, err = "", ""
+            try:
+                proc.wait(timeout=max(0.0, min(CLIENT_REAP_S, deadline - time.monotonic())))
+            except subprocess.TimeoutExpired:
+                client_stuck = True  # the client cannot be reaped: report it, do not wait for it
+    else:
+        deadline = time.monotonic() + EMPTY_WAIT_S + BACKSTOP_WAIT_S
     if timed_out:
-        _kill_unit(unit)
+        _kill_unit(unit, deadline)
     elif proc.returncode != 0 and "Running as unit:" not in err:
         # systemd-run never started it: there is no unit to wait for
         return Result(UNIT_NOT_STARTED, "", f"{SYSTEMD_RUN}: the unit did not start")
-    if not _await_empty(unit):
+    if client_stuck or not _await_empty(unit, deadline):
         return Result(UNIT_NOT_EMPTY, "", f"{unit}: still running after being killed")
-    if timed_out:
+    sigkilled = _main_was_sigkilled(unit, time.monotonic() + CALL_CAP_S)
+    _forget(unit, time.monotonic() + CALL_CAP_S)
+    if timed_out or sigkilled:
         return Result(124, "", f"{argv[0]}: no answer in {timeout} s")
     return Result(proc.returncode, out, err)
 

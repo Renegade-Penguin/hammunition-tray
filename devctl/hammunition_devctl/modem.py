@@ -55,10 +55,6 @@ ROOT_UID = 0
 _MM_LIST = ("mmcli", "-L")
 _MM_PATH = "/org/freedesktop/ModemManager1/Modem/"
 _RUNG = re.compile(r"^recovered at rung (1|2|3|4|4b|5):", re.MULTILINE)
-_SIGKILLED = re.compile(r"code=killed\W+status=(?:9/)?KILL")
-"""How systemd-run says the main process died of SIGKILL (the wording differs
-between systemd versions); its exit status for that varies too, so the words
-decide, not the number."""
 _HEALTHY = re.compile(r"^already healthy:", re.MULTILINE)
 
 OUTCOMES = {
@@ -256,14 +252,14 @@ def _judge(done: Result) -> tuple[str, str | None]:
     """The honest outcome. Exit 0 is believed only with a valid rung line (or
     the tool's "already healthy" line) and a modem ModemManager now lists."""
     # 124: timeout(1) stopped the tool, or the runner's own deadline passed.
-    # 137, -9, or systemd saying the main process was killed: the tool ignored the TERM and --kill-after killed it (the
-    # KILL goes to timeout's whole group, itself included, hence -9).
+    # 137, -9: the same, as a plain wrapper reports it. When the unit's main
+    # process died of SIGKILL (the KILL goes to timeout's whole group, itself
+    # included) the runner has already said 124, from the manager's record.
     if done.returncode == _run.UNIT_NOT_STARTED:
         return "no-containment", None
     if done.returncode == _run.UNIT_NOT_EMPTY:
         return "stuck", None
-    killed = _SIGKILLED.search(done.stderr) is not None
-    if done.returncode in (124, 137, -9) or killed:
+    if done.returncode in (124, 137, -9):
         return "timeout", None
     if not done.ok:
         return _failure(), None

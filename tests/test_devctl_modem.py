@@ -489,9 +489,6 @@ def test_reset_runs_the_command_in_the_fixed_unit(
 ) -> None:
     seen: dict[str, object] = {}
 
-    def runner(argv: object, **kw: object) -> Result:  # pragma: no cover - replaced below
-        raise AssertionError
-
     from hammunition_devctl import run as run_mod
 
     def fake_run(argv: object, *, timeout: int | None = None, unit: str | None = None) -> Result:
@@ -553,21 +550,21 @@ def test_a_descendant_that_leaves_the_process_group_is_dead_before_the_lock_is_r
         os.close(fd)
 
 
-# --- the kill wording, whatever systemd version said it ----------------------------
+# --- the modem verb reads the exit status only, never the service's output ----------
 
 
 @pytest.mark.parametrize(
     ("code", "stderr", "outcome"),
     [
-        (255, "Main processes terminated with: code=killed, status=9/KILL\n", "timeout"),
-        (255, "Main processes terminated with: code=killed/status=KILL\n", "timeout"),
-        (1, "Main processes terminated with: code=killed, status=9/KILL\n", "timeout"),
         (124, "", "timeout"),
-        (255, "Main processes terminated with: code=exited, status=255\n", "still-down"),
-        (1, "Main processes terminated with: code=killed, status=15/TERM\n", "still-down"),
+        (137, "", "timeout"),
+        (-9, "", "timeout"),
+        (255, "", "still-down"),
+        (255, "child says: code=killed, status=9/KILL\n", "still-down"),
+        (1, "Main processes terminated with: code=killed/status=KILL\n", "still-down"),
     ],
 )
-def test_a_sigkilled_unit_reads_as_a_timeout_whatever_the_exit_status_or_wording(
+def test_a_phrase_in_the_output_never_makes_a_timeout(
     world: dict[str, Path],
     as_root: None,
     capsys: pytest.CaptureFixture[str],
@@ -596,13 +593,17 @@ def _stand_ins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         f'printf "%s\\n" "$@" > {d}/run.argv\n'
         f"env > {d}/run.env\n"
         "echo 'Running as unit: stand-in.service' >&2\n"
+        # "quick": the client returns at once with the exit status and stderr in `quick`
+        f'if [ -e {d}/quick ]; then echo "$(cat {d}/quick.err)" >&2; exit "$(cat {d}/quick)"; fi\n'
         "exec sleep 600\n"
     )
     sctl = d / "systemctl"
     sctl.write_text(
         "#!/bin/sh\n"
         f'echo "$*" >> {d}/ctl.log\n'
+        f'if [ -e {d}/slow ]; then exec sleep 20; fi\n'
         'case "$1" in\n'
+        f'  show) cat {d}/show.out 2>/dev/null ;;\n'
         f'  is-active) if [ -e {d}/stopped ]; then echo inactive; exit 3; else echo active; fi ;;\n'
         "esac\n"
     )
@@ -615,6 +616,7 @@ def _stand_ins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(modem, "TIMEOUT_S", 1)
     monkeypatch.setattr(modem, "KILL_AFTER_S", 0)
     monkeypatch.setattr(modem, "GRACE_S", 0)
+    monkeypatch.setattr(run_mod, "CALL_CAP_S", 5.0)
     return d
 
 
@@ -718,3 +720,66 @@ def test_the_service_is_started_with_only_the_two_fixed_environment_words(
     env = dict(line.partition("=")[::2] for line in (d / "run.env").read_text().splitlines())
     assert "SECRET_TOKEN" not in env and "LD_PRELOAD" not in env
     assert set(env) <= {"PATH", "LC_ALL", "LANG", "PWD", "SHLVL", "_", "OLDPWD"}
+
+
+def test_the_manager_record_says_sigkilled_so_it_is_a_timeout_and_the_unit_is_forgotten(
+    world: dict[str, Path],
+    as_root: None,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    d = _stand_ins(tmp_path, monkeypatch)
+    (d / "quick").write_text("255")
+    (d / "quick.err").write_text("")
+    (d / "show.out").write_text("ExecMainCode=2\nExecMainStatus=9\n")
+    (d / "stopped").write_text("")
+    _usb(world, "1-4", "2c7c")
+    set_runner(None)
+    assert _reset(as_root, capsys)[:2] == (1, "outcome: timeout\n")
+    log = (d / "ctl.log").read_text().splitlines()
+    assert sum(1 for x in log if x.startswith("reset-failed")) == 2  # before the run, and after reading
+    assert any(x.startswith("show") for x in log)
+
+
+def test_the_tools_own_words_cannot_say_it_was_killed(
+    world: dict[str, Path],
+    as_root: None,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    d = _stand_ins(tmp_path, monkeypatch)
+    (d / "quick").write_text("255")
+    (d / "quick.err").write_text("Main processes terminated with: code=killed, status=9/KILL")
+    (d / "show.out").write_text("ExecMainCode=1\nExecMainStatus=255\n")  # the manager: it exited
+    (d / "stopped").write_text("")
+    _usb(world, "1-4", "2c7c")
+    set_runner(None)
+    assert _reset(as_root, capsys)[:2] == (1, "outcome: still-down\n")
+
+
+def test_a_manager_that_will_not_answer_cannot_hold_the_lock_past_the_deadline(
+    world: dict[str, Path],
+    as_root: None,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import time
+
+    from hammunition_devctl import run as run_mod
+
+    d = _stand_ins(tmp_path, monkeypatch)
+    (d / "slow").write_text("")  # every systemctl call hangs for 20 s
+    monkeypatch.setattr(run_mod, "CALL_CAP_S", 0.4)
+    monkeypatch.setattr(run_mod, "EMPTY_WAIT_S", 0.5)
+    monkeypatch.setattr(run_mod, "BACKSTOP_WAIT_S", 0.5)
+    _usb(world, "1-4", "2c7c")
+    set_runner(None)
+    started = time.monotonic()
+    code, out, _ = _reset(as_root, capsys)
+    elapsed = time.monotonic() - started
+    assert (code, out) == (1, "outcome: stuck\n")
+    # 1 s run + one 1 s window + three capped reads; never the 20 s a call takes
+    assert elapsed < 6, f"the wait was {elapsed:.1f} s"

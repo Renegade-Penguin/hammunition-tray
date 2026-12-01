@@ -120,7 +120,7 @@ def test_a_child_that_leaves_the_process_group_is_still_killed_and_the_call_wait
 def test_the_unit_is_gone_when_the_call_returns(tmp_path: Path, unit: str) -> None:
     result = run(_script(tmp_path, "echo done\n"), timeout=20, unit=unit)
     assert (result.ok, result.stdout.strip()) == (True, "done")
-    assert run_mod._unit_empty(unit)
+    assert run_mod._unit_empty(unit, time.monotonic() + 15)
 
 
 def test_the_exit_status_is_the_commands(tmp_path: Path, unit: str) -> None:
@@ -177,8 +177,53 @@ def test_a_timeout_without_a_unit_is_refused_not_run_uncontained(tmp_path: Path)
 def test_a_unit_that_does_not_empty_is_reported_not_swallowed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unit: str
 ) -> None:
-    monkeypatch.setattr(run_mod, "_unit_empty", lambda name, wait=0.0: False)
+    monkeypatch.setattr(run_mod, "_unit_empty", lambda name, deadline: False)
     monkeypatch.setattr(run_mod, "EMPTY_WAIT_S", 0.2)
     monkeypatch.setattr(run_mod, "BACKSTOP_WAIT_S", 0.2)
     result = run(_script(tmp_path, "echo hi\n"), timeout=20, unit=unit)
     assert result.returncode == run_mod.UNIT_NOT_EMPTY
+
+
+def test_a_main_process_that_kills_itself_is_a_timeout_by_the_managers_record(
+    tmp_path: Path, unit: str
+) -> None:
+    result = run(_script(tmp_path, "kill -KILL $$\n"), timeout=20, unit=unit)
+    assert result.returncode == 124
+    assert run_mod._unit_empty(unit, time.monotonic() + 15)
+
+
+def test_a_child_that_prints_the_killed_wording_and_exits_255_is_not_a_timeout(
+    tmp_path: Path, unit: str
+) -> None:
+    result = run(
+        _script(tmp_path, 'echo "code=killed, status=9/KILL" >&2; exit 255\n'), timeout=20, unit=unit
+    )
+    assert result.returncode == 255
+
+
+def test_a_client_that_cannot_be_reaped_is_reported_stuck_without_an_unbounded_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unit: str
+) -> None:
+    class Stuck:
+        pid = 2**22 + 7
+        returncode = None
+
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+            raise subprocess.TimeoutExpired("x", timeout or 0)
+
+        def wait(self, timeout: float | None = None) -> int:
+            assert timeout is not None, "an unbounded wait"
+            raise subprocess.TimeoutExpired("x", timeout)
+
+        def kill(self) -> None:
+            pass
+
+    monkeypatch.setattr(run_mod.subprocess, "Popen", lambda *a, **k: Stuck())
+    monkeypatch.setattr(run_mod.os, "killpg", lambda *a: None)
+    monkeypatch.setattr(run_mod, "_systemctl", lambda *a, deadline: None)
+    monkeypatch.setattr(run_mod, "CLIENT_REAP_S", 0.2)
+    monkeypatch.setattr(run_mod, "EMPTY_WAIT_S", 0.2)
+    monkeypatch.setattr(run_mod, "BACKSTOP_WAIT_S", 0.2)
+    started = time.monotonic()
+    assert run(("/bin/true",), timeout=1, unit=unit).returncode == run_mod.UNIT_NOT_EMPTY
+    assert time.monotonic() - started < 6
