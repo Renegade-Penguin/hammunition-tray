@@ -281,9 +281,30 @@ shows what came of it: recovered (and at which step), still down, a full power
 cycle needed, timed out, the recovery tool not installed, refused, or already
 running. The verb takes no arguments and runs one fixed command, the root-owned
 `/usr/local/libexec/quectel-usbnet recover --yes` that `quectel-usbnet
-install-resume-hook` installs, under `timeout --kill-after=10 300`; whatever
-is still running at the end is killed with its whole process group, and the
-lock is held until then. It refuses to run that file unless it is a regular
+install-resume-hook` installs, under `timeout --kill-after=10 300`, as a transient systemd
+service (`hammunition-modem-reset`). Whatever is still running at the end is
+killed with the service's whole cgroup, which nothing inside can leave, and the
+lock is held until the service is seen stopped: after the kill the tray keeps
+killing and looking for up to two minutes, past the service's own run-time
+limit, which stops it regardless. If it is still not seen stopped after that
+(the outcome says *stuck*), the lock is let go, because the helper has to exit;
+what then keeps a second reset from overlapping is that systemd refuses to
+start a second service of the same fixed name while the first exists, and that
+refusal is reported as the reset not starting. Without systemd as init the
+reset does not run and says so.
+
+**What decides "timed out".** Only the manager's own record of the service (whether its main process died of SIGKILL) and the helper's own deadline; nothing the recovery tool prints can say it. A failed service's record is read and then cleared with `reset-failed`, before and after every run. Every look at the service, every kill and every wait is bounded by one wall-clock deadline of about two minutes, so a manager that stops answering cannot hold the lock longer.
+
+**The service's environment.** The recovery tool does not inherit anything from
+the person, the tray or the pkexec session: the service is started by the
+system manager, so it gets the manager's own environment (its
+`DefaultEnvironment`, anything set with `systemctl set-environment`, and the
+variables systemd adds to every service), plus `LC_ALL=C` and `LANG=C`. That
+set is whatever the administrator has configured for systemd; this tray does
+not clear it. The tests prove that the client is started with an environment of
+three words and that exactly those two variables are passed on, and, where a
+systemd user manager exists, that none of the caller's variables reach the
+service. They cannot prove what a given system manager adds itself. It refuses to run that file unless it is a regular
 file owned by root that only root can write, and every directory above it, up
 to `/`, is a real directory owned by root that only root can write. The check
 is made, then made again just before the run, and the run is refused if any

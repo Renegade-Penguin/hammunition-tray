@@ -373,6 +373,10 @@ function modemResetMessage(code, stdout, stderr, tr) {
         return { message: tr("Modem reset was refused: the recovery tool is not a root-owned file only root can write."), error: true };
     case "busy":
         return { message: tr("A modem reset is already running."), error: true };
+    case "no-containment":
+        return { message: tr("Modem reset could not start: this system cannot run it safely contained."), error: true };
+    case "stuck":
+        return { message: tr("The reset was stopped, but something it started is still running. Wait a minute before trying again."), error: true };
     }
     return { message: tr("The modem reset gave no clear answer."), error: true };
 }

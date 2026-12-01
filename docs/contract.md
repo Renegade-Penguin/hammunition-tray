@@ -265,7 +265,7 @@ missing or fails: nothing is offered). `detail` is a fixed sentence.
 ### `modem reset`
 
 Argv `modem reset`, nothing after it. pkexec; without root it exits 2. Runs
-one fixed command, `/usr/bin/timeout --kill-after=10 300 /usr/local/libexec/quectel-usbnet
+one fixed command, run as a transient systemd service named `hammunition-modem-reset` (its cgroup is killed and seen empty before the verb returns, so a child cannot outlive it by leaving the process group, except for the `stuck` outcome below: when the unit is not seen stopped within the bounded wait the verb returns anyway, and systemd's refusal to start a second unit of the same fixed name is then what prevents an overlap), `/usr/bin/timeout --kill-after=10 300 /usr/local/libexec/quectel-usbnet
 recover --yes`, under the lock the resume hook uses, and only when that file
 is a regular file owned by root that only root can write and every directory
 above it, up to `/`, is a real directory owned by root that only root can write
@@ -283,6 +283,8 @@ adds ` rung=1|2|3|4|4b|5|none`), and:
 | `tool-missing` | 2 | the recovery tool is not installed |
 | `unsafe` | 2 | the tool or the lock file failed the ownership test |
 | `busy` | 2 | a recovery is already running |
+| `no-containment` | 2 | this system cannot run the recovery in its own systemd unit (systemd is not init, or the unit would not start); nothing was run |
+| `stuck` | 1 | the unit was killed repeatedly but was not seen stopped within about two minutes; the lock is let go, and systemd's refusal to start a second unit of the same name is what stops an overlap |
 
 The tool's own output is never passed on. Exit 2 also puts `error: ...` on
 stderr. This is the one verb whose stdout is not empty on exit 1 and 2.

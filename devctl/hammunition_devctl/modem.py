@@ -24,6 +24,7 @@ import stat
 from pathlib import Path
 from typing import Any
 
+from hammunition_devctl import run as _run
 from hammunition_devctl.run import Result, run
 
 __all__ = ["OUTCOMES", "read_modem", "reset"]
@@ -35,9 +36,14 @@ the tool otherwise asks about on a terminal, and there is none here."""
 TIMEOUT_BIN = "/usr/bin/timeout"
 TIMEOUT_S = 300
 KILL_AFTER_S = 10
+GRACE_S = 20
+"""Seconds beyond ``timeout``'s own bound before the runner steps in."""
 """``timeout --kill-after``: a tool that ignores the TERM is killed this long
 after it. The runner's own bound (:func:`reset`) is longer still and kills the
 whole process group."""
+UNIT = "hammunition-modem-reset"
+"""The transient systemd service the recovery runs in. A fixed name, so a
+second start while one lives is refused by systemd as well as by the lock."""
 ANCHOR = "/"
 """The top of the directory chain that is checked (the tests move it)."""
 LOCK = "/run/quectel-usbnet-recover.lock"
@@ -59,6 +65,8 @@ OUTCOMES = {
     "tool-missing": 2,
     "unsafe": 2,
     "busy": 2,
+    "no-containment": 2,
+    "stuck": 1,
 }
 """Each outcome the ``reset`` verb can print, and its exit code."""
 
@@ -145,6 +153,11 @@ def _tool_check() -> tuple[str, str, Identity | None]:
     return "", "", tuple(seen)
 
 
+def _containment_problem() -> str | None:
+    """A seam over :func:`hammunition_devctl.run.containment_problem`."""
+    return _run.containment_problem()
+
+
 def _between_check_and_exec() -> None:
     """A seam: a test swaps a directory here, in the window the recheck closes."""
 
@@ -193,6 +206,10 @@ def reset() -> tuple[int, list[str]]:
     if verdict != "" or identity is None:
         _say(verdict or "unsafe")
         return OUTCOMES[verdict or "unsafe"], [reason]
+    contained = _containment_problem()
+    if contained is not None:
+        _say("no-containment")
+        return OUTCOMES["no-containment"], [contained]
     fd = _open_lock()
     if fd is None:
         _say("unsafe")
@@ -215,7 +232,8 @@ def reset() -> tuple[int, list[str]]:
                 TOOL,
                 *TOOL_ARGV_TAIL,
             ),
-            timeout=TIMEOUT_S + KILL_AFTER_S + 20,
+            timeout=TIMEOUT_S + KILL_AFTER_S + GRACE_S,
+            unit=UNIT,
         )
         # The lock stays held through the state read below, so a second
         # recovery cannot start while this one is still being judged.
@@ -234,8 +252,13 @@ def _judge(done: Result) -> tuple[str, str | None]:
     """The honest outcome. Exit 0 is believed only with a valid rung line (or
     the tool's "already healthy" line) and a modem ModemManager now lists."""
     # 124: timeout(1) stopped the tool, or the runner's own deadline passed.
-    # 137 or -9: the tool ignored the TERM and --kill-after killed it (the
-    # KILL goes to timeout's whole group, itself included, hence -9).
+    # 137, -9: the same, as a plain wrapper reports it. When the unit's main
+    # process died of SIGKILL (the KILL goes to timeout's whole group, itself
+    # included) the runner has already said 124, from the manager's record.
+    if done.returncode == _run.UNIT_NOT_STARTED:
+        return "no-containment", None
+    if done.returncode == _run.UNIT_NOT_EMPTY:
+        return "stuck", None
     if done.returncode in (124, 137, -9):
         return "timeout", None
     if not done.ok:

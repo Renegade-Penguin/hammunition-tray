@@ -79,6 +79,8 @@ RESULTS = {
     "tool-missing": (2, "outcome: tool-missing\n", "error: x"),
     "unsafe": (2, "outcome: unsafe\n", "error: y"),
     "busy": (2, "outcome: busy\n", "error: z"),
+    "no-containment": (2, "outcome: no-containment\n", "error: c"),
+    "stuck": (1, "outcome: stuck\n", ""),
     "dismissed": (126, "", "Error: Dismissed"),
     "refused": (127, "", "Not authorized"),
     "no-outcome-line": (1, "", "error: something odd"),
@@ -190,7 +192,9 @@ class ModemLogic(unittest.TestCase):
         self.assertIn("not installed", self.message("tool-missing")["message"])
         self.assertIn("refused", self.message("unsafe")["message"])
         self.assertIn("already running", self.message("busy")["message"])
-        for name in ("still-down", "power-cycle", "timeout", "tool-missing", "unsafe", "busy"):
+        self.assertIn("safely contained", self.message("no-containment")["message"])
+        self.assertIn("still running", self.message("stuck")["message"])
+        for name in ("still-down", "power-cycle", "timeout", "tool-missing", "unsafe", "busy", "no-containment", "stuck"):
             self.assertTrue(self.message(name)["error"], name)
 
     def test_a_forged_rung_or_outcome_is_never_shown(self):
