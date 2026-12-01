@@ -205,7 +205,6 @@ def _contained(argv: Sequence[str], timeout: int, unit: str) -> Result:
     timed_out = False
     client_stuck = False
     out = err = ""
-    deadline = time.monotonic() + EMPTY_WAIT_S + BACKSTOP_WAIT_S
     try:
         out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
