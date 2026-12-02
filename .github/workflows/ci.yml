@@ -116,4 +116,4 @@ jobs:
           HAMMUNITION_REQUIRE_PYQT6: "1"
           HAMMUNITION_REQUIRE_NODE: "1"
           QT_QPA_PLATFORM: offscreen
-        run: /usr/bin/python3 -m pytest tests -v
+        run: pytest tests -v
