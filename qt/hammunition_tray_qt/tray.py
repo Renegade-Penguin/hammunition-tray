@@ -121,6 +121,7 @@ class Tray(QObject):
         self._radios_polling = False
         self._uplink_polling = False
         self._modem_polling = False
+        self._modem_repoll_pending = False
         self._model: list[MenuEntry] | None = None
 
         self.menu = QMenu()
@@ -219,15 +220,21 @@ class Tray(QObject):
 
     def _refresh_modem(self) -> None:
         if self._modem_polling:
+            self._modem_repoll_pending = True
             return
         self._modem_polling = True
         program, args = logic.modem_poll_argv()
         self.runner.run(program, args, self._modem_polled, timeout_ms=POLL_TIMEOUT_MS)
 
     def _modem_polled(self, result: ProcResult) -> None:
-        self._modem_polling = False
-        self.state = logic.apply_modem_poll(self.state, result)
-        self._render()
+        try:
+            self.state = logic.apply_modem_poll(self.state, result)
+            self._render()
+        finally:
+            self._modem_polling = False
+            if self._modem_repoll_pending:
+                self._modem_repoll_pending = False
+                self._refresh_modem()
 
     def _refresh_devices(self) -> None:
         if self._polling:

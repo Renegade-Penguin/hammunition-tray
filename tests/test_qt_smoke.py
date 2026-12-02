@@ -500,6 +500,34 @@ class Smoke(unittest.TestCase):
         self.assertIn((HELPER, ["modem", "state"]), runner.calls[1:])
         self.assertIn("Modem recovered (recovery step 3)", self.texts(tray))
 
+    def test_reset_during_modem_poll_queues_one_follow_up(self):
+        def exercise(result):
+            tray, runner = self.modem_tray()
+            original_run = runner.run
+            callbacks = []
+
+            def defer_modem(program, args, done, timeout_ms=None):
+                if (program, args) == (HELPER, ["modem", "state"]):
+                    runner.calls.append((program, list(args)))
+                    callbacks.append(done)
+                else:
+                    original_run(program, args, done, timeout_ms=timeout_ms)
+
+            runner.run = defer_modem
+            tray._refresh_modem()
+            tray.act_modem_reset()
+            self.assertEqual(len(callbacks), 1)
+            callbacks.pop(0)(result)
+            self.assertEqual(len(callbacks), 1)
+            self.assertEqual(runner.calls.count((HELPER, ["modem", "state"])), 2)
+            callbacks.pop(0)(result)
+            self.assertEqual(len(callbacks), 0)
+            self.assertEqual(runner.calls.count((HELPER, ["modem", "state"])), 2)
+
+        for result in (_doc_ok(MODEMS["detected"]), ProcResult(started=True, code=1)):
+            with self.subTest(result=result):
+                exercise(result)
+
     def test_each_outcome_is_shown_in_the_menu(self):
         for name, words in (
             ("still-down", "still down"),
