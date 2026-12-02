@@ -18,7 +18,7 @@ import time
 from dataclasses import dataclass, replace
 
 from . import controls, timelogic
-from .controls import RadioRow, ServiceRow, ServicesDoc, UplinkRow
+from .controls import ModemRow, RadioRow, ServiceRow, ServicesDoc, UplinkRow
 from .timelogic import TimeState
 
 # The wrapper `hammunition hardware apply` installs. The polkit action
@@ -122,6 +122,13 @@ class TrayState:
     uplink_unsupported: bool = False
     uplink_error: str = ""
     uplink_duration: str = controls.UPLINK_DEFAULT_DURATION
+    # The Modem group (`modem state`): the row (None until the first answer, and
+    # again for a helper without the verb), its own error, and what the last
+    # Reset modem said (`modem_message_is_error` says how to show it).
+    modem: ModemRow | None = None
+    modem_error: str = ""
+    modem_message: str = ""
+    modem_message_is_error: bool = False
     # What the operator just asked for and no poll has confirmed: shown at
     # once, replaced by the next poll, dropped if the verb fails.
     # (key, value) pairs; see controls.service_pending.
@@ -141,6 +148,7 @@ class MenuEntry:
     # info | toggle | forget | heading | time | note | mode | error | footer
     # | separator | quit | service-run | service-login | radio | uplink-mode
     # | uplink-duration | repair (the one-click Network Repair action)
+    # | modem-reset (the Modem group's one button)
     kind: str
     text: str = ""
     enabled: bool = False
@@ -231,6 +239,15 @@ def uplink_poll_argv() -> tuple[str, list[str]]:
     return controls.uplink_poll_argv(HELPER)
 
 
+def modem_poll_argv() -> tuple[str, list[str]]:
+    return controls.modem_poll_argv(HELPER)
+
+
+def modem_reset_argv() -> tuple[str, list[str]]:
+    """pkexec, the helper, ``modem reset``: three fixed words, no argument."""
+    return controls.modem_reset_argv(PKEXEC, HELPER)
+
+
 def set_uplink_duration(state: TrayState, duration: str) -> TrayState:
     """The operator chose how long the next Network Repair lasts. Nothing runs."""
     if duration not in dict(controls.UPLINK_DURATIONS):
@@ -311,6 +328,45 @@ def _apply_group(
         pending=pending,
         **{kind: out.doc, unsupported: out.unsupported, err: out.error},
     )
+
+
+def apply_modem_poll(state: TrayState, result: ProcResult) -> TrayState:
+    """A modem poll. No pending requests and no epoch: the Modem group has no
+    switch that shows an intent before the helper confirms it."""
+    out = controls.poll_outcome(
+        "modem", result.started, result.crashed, result.code, result.stdout, result.stderr
+    )
+    if out.keep:
+        return replace(state, modem_error=out.error)
+    # No helper, or one without the verb: the group is not shown.
+    row = out.doc if isinstance(out.doc, ModemRow) else None
+    return replace(state, modem=row, modem_error=out.error)
+
+
+def begin_modem_reset(state: TrayState) -> TrayState:
+    return replace(
+        state,
+        acting=True,
+        last_error="",
+        action_error="",
+        modem_message="",
+        modem_message_is_error=False,
+    )
+
+
+def apply_modem_reset(state: TrayState, result: ProcResult, desktop: str = "") -> TrayState:
+    """``pkexec HELPER modem reset`` finished. The outcome line is read by the
+    shared rules (controls.modem_reset_message); a pkexec that did not start,
+    crashed, or found no authentication agent is said like any other action."""
+    state = replace(state, acting=False)
+    if not result.started:
+        return replace(state, action_error="Could not run pkexec; is it installed?")
+    if result.crashed:
+        return replace(state, action_error="Action failed (pkexec stopped unexpectedly)")
+    if result.code == 127 and "no authentication agent" in result.stderr.lower():
+        return replace(state, action_error=no_agent_message(desktop))
+    message, is_error = controls.modem_reset_message(result.code, result.stdout, result.stderr)
+    return replace(state, modem_message=message, modem_message_is_error=is_error)
 
 
 def begin_control(state: TrayState, entry: "MenuEntry") -> TrayState:
@@ -631,6 +687,32 @@ def _uplink_entries(state: TrayState, now: float) -> list[MenuEntry]:
     return entries
 
 
+def _modem_entries(state: TrayState) -> list[MenuEntry]:
+    """The Modem group: shown when the modem is there or should be, with its one
+    button, and what the last reset said (which stays after the group goes)."""
+    entries: list[MenuEntry] = []
+    row = state.modem
+    if controls.modem_visible(row) and row is not None:
+        words = controls.MODEM_STRINGS
+        entries += [
+            MenuEntry("separator"),
+            MenuEntry("heading", words["group_modem"]),
+            _group_line(controls.modem_label(row)),
+            MenuEntry(
+                "modem-reset",
+                words["modem_resetting"] if state.acting else words["modem_reset"],
+                enabled=controls.modem_reset_enabled(row, state.acting),
+            ),
+        ]
+    if state.modem_message:
+        entries.append(
+            MenuEntry("error" if state.modem_message_is_error else "info", state.modem_message)
+        )
+    if state.modem_error:
+        entries.append(MenuEntry("error", state.modem_error))
+    return entries
+
+
 def _radios_entries(state: TrayState) -> list[MenuEntry]:
     entries = [MenuEntry("separator"), MenuEntry("heading", controls.GROUP_RADIOS)]
     if state.radios_unsupported:
@@ -717,6 +799,7 @@ def menu_model(state: TrayState, now: float | None = None) -> list[MenuEntry]:
         entries += _services_entries(state)
         entries += _radios_entries(state)
         entries += _uplink_entries(state, time.time() if now is None else now)
+        entries += _modem_entries(state)
         entries += _time_entries(state)
     # The action's error last: it may be a park, a wake or a time mode.
     for error in (state.time_error, state.action_error):

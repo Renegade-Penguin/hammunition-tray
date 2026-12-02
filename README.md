@@ -315,7 +315,7 @@ already write one of those root-owned directories could use it. It takes the
 resume hook's lock, so two clicks, or a click during a resume recovery, never
 run two. Exit 0 from the tool is believed only if it printed its own
 "recovered at rung" or "already healthy" line and ModemManager then lists a
-modem; otherwise the outcome is *still down* (or *power cycle*). The Qt tray does not have this group yet.
+modem; otherwise the outcome is *still down* (or *power cycle*). The Qt tray has the same group in its menu (*Modem detected* or *Modem not detected*, a **Reset modem** item, and the outcome line), with the same states, the same closed list of messages and the same one fixed command; a test holds its wording equal to the applet's.
 
 `HELPER` is `/usr/local/libexec/hammunition-devctl`. A service's scope comes
 from its row, and a name must have the shape the helper accepts

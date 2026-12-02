@@ -222,6 +222,81 @@ class ModemLogic(unittest.TestCase):
         self.assertEqual(kinds[f"{HELPER} services start modem"], "control")
 
 
+@unittest.skipIf(NODE is None, "node is not installed")
+class ModemParity(unittest.TestCase):
+    """The Qt tray's controls.py against the applet's controlslogic.js, over the
+    same inputs, word for word: no copy-paste drift."""
+
+    @classmethod
+    def setUpClass(cls):
+        import sys
+
+        sys.path.insert(0, str(ROOT / "qt"))
+        from hammunition_tray_qt import controls
+
+        cls.controls = controls
+        base = ModemLogic
+        base.setUpClass()
+        cls.js = base.out
+        cls.row_names = base.row_names
+        cls.results = base.results
+
+    def test_every_fixed_sentence_is_the_same(self):
+        self.assertEqual(self.controls.MODEM_STRINGS, self.js["strings"])
+
+    def test_parsing_agrees(self):
+        c = self.controls
+        for raw, doc in zip(DOCS.values(), self.js["parse"]):
+            self.assertEqual(c.parse_modem(json.dumps(raw)).state, doc["ok"]["state"])
+        for n in (5, 6):
+            self.assertIn("throws", self.js["parse"][n])
+
+    def test_the_poll_outcomes_agree(self):
+        c = self.controls
+        polls = [
+            (127, "", "command not found"),
+            (2, "", "usage: hammunition-devctl\nerror: argument verb: invalid choice: 'modem'"),
+            (1, "", "boom"),
+            (0, "not json", ""),
+            (0, json.dumps({"kind": "radios"}), ""),
+            (0, json.dumps(DOCS["not-detected"]), ""),
+            (0, json.dumps({**DOCS["detected"], "version": 0}), ""),
+        ]
+        for (code, out, err), js in zip(polls, self.js["polls"]):
+            py = c.poll_outcome("modem", True, False, code, out, err)
+            self.assertEqual(
+                (py.doc is not None and py.doc.state, py.unsupported, py.error, py.keep),
+                (js["doc"] is not None and js["doc"]["state"], js["unsupported"], js["error"], js["keep"]),
+                (code, out),
+            )
+
+    def test_visibility_labels_and_enabling_agree(self):
+        c = self.controls
+        docs = [None] + [
+            c.ModemRow(d["state"] if d["state"] != "exploding" else "unknown", "") for d in DOCS.values()
+        ]
+        for row, js in zip(docs, self.js["rows"]):
+            self.assertEqual(c.modem_visible(row), js["visible"])
+            self.assertEqual(c.modem_reset_enabled(row, False), js["enabled"])
+            self.assertEqual(c.modem_reset_enabled(row, True), js["busy"])
+            if row is not None:
+                self.assertEqual(c.modem_label(row), js["label"])
+
+    def test_the_command_agrees(self):
+        self.assertEqual(
+            [PKEXEC, *self.controls.modem_reset_argv(PKEXEC, HELPER)[1]][0:1]
+            + self.controls.modem_reset_argv(PKEXEC, HELPER)[1],
+            self.js["argv"],
+        )
+
+    def test_every_outcome_message_agrees(self):
+        c = self.controls
+        for name, js in zip(self.results, self.js["messages"]):
+            code, stdout, stderr = RESULTS[name]
+            message, is_error = c.modem_reset_message(code, stdout, stderr)
+            self.assertEqual({"message": message, "error": is_error}, js, name)
+
+
 class ModemWiring(unittest.TestCase):
     """The QML cannot be drawn here; its wiring is checked as text."""
 

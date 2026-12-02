@@ -271,3 +271,16 @@ UPLINK_POLLS = {
     "nan": (0, '{"kind": "uplink", "version": NaN, "present": true}', ""),
     "unavailable": (0, json.dumps(UPLINKS["missing"]), ""),
 }
+
+
+def modem_doc(state="detected", detail="", version=1):
+    return {"kind": "modem", "version": version, "state": state, "detail": detail}
+
+
+MODEMS = {
+    "detected": modem_doc("detected"),
+    "not-detected": modem_doc("not-detected", "a Quectel device is on the USB bus"),
+    "absent": modem_doc("absent", "no Quectel device on the USB bus"),
+    "unknown": modem_doc("unknown", "mmcli is not installed"),
+    "future": modem_doc("exploding"),
+}
