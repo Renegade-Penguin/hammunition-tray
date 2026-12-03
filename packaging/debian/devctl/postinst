@@ -22,6 +22,14 @@ case "$1" in
             install -m 0755 "$src" "$dest.new"
             mv -f "$dest.new" "$dest"
         fi
+        dest=/usr/local/libexec/hammunition-devctl-modem
+        src=/usr/share/hammunition-devctl/modem-wrapper
+        if [ ! -e "$dest" ] || grep -qxF "$mark" "$dest"; then
+            install -m 0755 "$src" "$dest.new"
+            mv -f "$dest.new" "$dest"
+        else
+            echo "hammunition-devctl: $dest belongs to another installer; left alone" >&2
+        fi
         ;;
 esac
 

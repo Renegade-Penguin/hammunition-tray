@@ -50,7 +50,7 @@ def test_the_policy_is_well_formed_xml() -> None:
 def test_the_policy_declares_exactly_one_action_with_our_id() -> None:
     root = ElementTree.fromstring(policy_xml())
     actions = root.findall("action")
-    assert len(actions) == 1
+    assert len(actions) == 2
     assert actions[0].get("id") == ACTION_ID
 
 
@@ -65,7 +65,7 @@ def test_the_policy_prompts_once_then_stays_quiet_for_the_session() -> None:
 
 def test_the_policy_annotates_the_wrapper_path_it_authorises() -> None:
     root = ElementTree.fromstring(policy_xml())
-    annotations = {a.get("key"): (a.text or "") for a in root.findall("action/annotate")}
+    annotations = {a.get("key"): (a.text or "") for a in root.findall("action[1]/annotate")}
     assert annotations["org.freedesktop.policykit.exec.path"] == HELPER_PATH
     assert annotations["org.freedesktop.policykit.exec.allow_gui"] == "true"
 
@@ -433,7 +433,7 @@ def test_the_one_action_says_it_also_sets_the_time_source() -> None:
 
     xml = policy_xml()
     assert "time source" in xml
-    assert xml.count("<action id=") == 1
+    assert xml.count("<action id=") == 2
 
 
 def test_the_wrapper_carries_the_mark_an_uninstall_looks_for() -> None:
@@ -447,3 +447,26 @@ def test_the_wrapper_carries_the_mark_an_uninstall_looks_for() -> None:
 
 def test_the_one_action_says_it_also_controls_services() -> None:
     assert "service" in policy_xml()
+
+
+def test_modem_has_a_separate_uncached_action_and_general_wrapper_rejects_reset():
+    import xml.etree.ElementTree as ET
+    from hammunition_devctl.polkit import policy_xml, wrapper_script
+    actions = {a.attrib['id']: a for a in ET.fromstring(policy_xml()).findall('action')}
+    modem = actions['com.chiefgyk3d.hammunition.devctl.modem']
+    assert modem.findtext('defaults/allow_active') == 'auth_self'
+    assert 'modem' in modem.findtext('message').lower()
+    assert 'modem reset' in wrapper_script('/usr/bin/python3', ENTRY)
+
+
+def test_wrapper_refuses_interpreter_in_writable_tree(tmp_path):
+    import subprocess
+    from hammunition_devctl.polkit import wrapper_script
+    interpreter = tmp_path / 'python'
+    interpreter.write_text('#!/bin/sh\necho EXECUTED\n')
+    interpreter.chmod(0o755)
+    wrapper = tmp_path / 'wrapper'
+    wrapper.write_text(wrapper_script(str(interpreter), ENTRY))
+    result = subprocess.run(['/bin/sh', str(wrapper)], capture_output=True, text=True)
+    assert result.returncode != 0
+    assert 'EXECUTED' not in result.stdout

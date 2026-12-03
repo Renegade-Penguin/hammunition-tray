@@ -359,7 +359,7 @@ def test_a_reinstall_leaves_no_file_an_older_version_shipped(tmp_path: Path) -> 
     assert not stale.exists()
 
 
-def test_install_sh_warns_about_an_interpreter_a_user_owns(tmp_path: Path) -> None:
+def test_install_sh_refuses_an_interpreter_a_user_owns(tmp_path: Path) -> None:
     """A wrapper that runs a Python (and, through the `time` verbs, an engine)
     from a tree an unprivileged account can edit is the escalation the
     runtime gate exists for; saying so at install time is the first line."""
@@ -367,8 +367,8 @@ def test_install_sh_warns_about_an_interpreter_a_user_owns(tmp_path: Path) -> No
     interp.parent.mkdir(parents=True)
     interp.symlink_to(sys.executable)
     done = _script("install.sh", tmp_path / "root", "--helper-only", "--yes", "--interpreter", str(interp))
-    assert done.returncode == 0
-    assert "owned by a non-root account" in done.stderr
+    assert done.returncode == 2
+    assert "root-owned interpreter" in done.stderr
 
 
 # A deeply nested flow mapping makes PyYAML recurse until RecursionError. The

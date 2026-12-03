@@ -661,7 +661,7 @@ def uplink_argv(helper: str, mode: str, duration: str) -> tuple[str, list[str]]:
 
 def modem_reset_argv(pkexec: str, helper: str) -> tuple[str, list[str]]:
     """Always through pkexec by its path, and nothing else on the line."""
-    return pkexec, [helper, "modem", "reset"]
+    return pkexec, [helper + "-modem"]
 
 
 def direct_error(started: bool, crashed: bool, code: int, stderr: str) -> str:

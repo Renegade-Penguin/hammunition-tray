@@ -15,10 +15,11 @@ commit**, and a front end's floor moves with it.
 - Installed path, fixed: `/usr/local/libexec/hammunition-devctl` (a small
   `/bin/sh` wrapper). The polkit action annotates exactly this path, so a
   caller never looks for it anywhere else and never discovers another.
-- Polkit action, one: `com.chiefgyk3d.hammunition.devctl`
+- General polkit action: `com.chiefgyk3d.hammunition.devctl`
   (`/usr/share/polkit-1/actions/com.chiefgyk3d.hammunition.devctl.policy`),
   `allow_active` = `auth_self_keep`, `allow_any` and `allow_inactive` =
   `auth_admin`.
+- Modem recovery uses `/usr/bin/pkexec /usr/local/libexec/hammunition-devctl-modem`, with no arguments. Its separate `com.chiefgyk3d.hammunition.devctl.modem` action uses `auth_self` for each active-session request. The general wrapper refuses `modem reset`.
 - Privileged calls are `/usr/bin/pkexec /usr/local/libexec/hammunition-devctl
   VERB ...`, by absolute path. Unprivileged calls run the wrapper directly.
 
@@ -264,7 +265,7 @@ missing or fails: nothing is offered). `detail` is a fixed sentence.
 
 ### `modem reset`
 
-Argv `modem reset`, nothing after it. pkexec; without root it exits 2. Runs
+The dedicated wrapper accepts no arguments and invokes `modem reset`. pkexec; without root it exits 2. Runs
 one fixed command, run as a transient systemd service named `hammunition-modem-reset` (its cgroup is killed and seen empty before the verb returns, so a child cannot outlive it by leaving the process group, except for the `stuck` outcome below: when the unit is not seen stopped within the bounded wait the verb returns anyway (the whole verb returns within about eight minutes: at most 15 s before the run, 330 s of run, 130 s of wind-down shared by the stopped-check, the record read and the cleanup, and a few seconds reaping the client), and systemd's refusal to start a second unit of the same fixed name is then what prevents an overlap), `/usr/bin/timeout --kill-after=10 300 /usr/local/libexec/quectel-usbnet
 recover --yes`, under the lock the resume hook uses, and only when that file
 is a regular file owned by root that only root can write and every directory

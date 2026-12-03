@@ -29,7 +29,7 @@ var ENGINE_FLOOR = "0.18.0";
 function sourceKind(source) {
     // By the command's own shape, not by what it contains: a service is
     // named by its owner, and " state" or "pkexec" can be part of a name.
-    if (/^\/usr\/bin\/pkexec \S+ modem reset$/.test(source)) return "modem_reset";
+    if (/^\/usr\/bin\/pkexec \S+-modem$/.test(source)) return "modem_reset";
     if (source.indexOf("/usr/bin/pkexec ") === 0) return "action";
     // A user-scope service verb or a radio verb, before any " state" test: a
     // service named "state" ends in " state".

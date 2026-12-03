@@ -73,6 +73,7 @@ class DevctlDebianPackage(unittest.TestCase):
         expected |= {
             f"{SHARE}/hammunition-devctl",
             f"{SHARE}/wrapper",
+            f"{SHARE}/modem-wrapper",
             "usr/share/polkit-1/actions/com.chiefgyk3d.hammunition.devctl.policy",
             "usr/share/doc/hammunition-devctl/copyright",
             "usr/share/doc/hammunition-devctl/README.md",
@@ -128,6 +129,7 @@ class DevctlDebianPackage(unittest.TestCase):
         ``scratch``, so what it does to /usr/local can be seen without root."""
         text = (self.control / name).read_text()
         text = text.replace("/usr/local/libexec", str(scratch / "libexec"))
+        text = text.replace(f"/{SHARE}/modem-wrapper", str(self.tree / SHARE / "modem-wrapper"))
         text = text.replace(f"/{SHARE}/wrapper", str(self.tree / SHARE / "wrapper"))
         script = scratch / name
         script.write_text(text)

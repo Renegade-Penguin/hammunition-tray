@@ -89,7 +89,7 @@ RESULTS = {
     "forged-trailing": (0, "outcome: recovered; reboot\n", ""),
 }
 SOURCES = [
-    f"{PKEXEC} {HELPER} modem reset",
+    f"{PKEXEC} {HELPER}-modem",
     f"{HELPER} modem state",
     f"{HELPER} state",
     f"{HELPER} radio state",
@@ -179,7 +179,7 @@ class ModemLogic(unittest.TestCase):
             self.assertFalse(seen[name]["enabled"], name)
 
     def test_the_reset_command_is_one_fixed_argv(self):
-        self.assertEqual(self.out["argv"], [PKEXEC, HELPER, "modem", "reset"])
+        self.assertEqual(self.out["argv"], [PKEXEC, HELPER + "-modem"])
 
     def test_each_outcome_has_its_message(self):
         self.assertEqual(self.message("recovered-3"), {"message": "Modem recovered (recovery step 3)", "error": False})
@@ -212,7 +212,7 @@ class ModemLogic(unittest.TestCase):
 
     def test_the_two_commands_are_told_apart_from_every_other(self):
         kinds = self.out["kinds"]
-        self.assertEqual(kinds[f"{PKEXEC} {HELPER} modem reset"], "modem_reset")
+        self.assertEqual(kinds[f"{PKEXEC} {HELPER}-modem"], "modem_reset")
         self.assertEqual(kinds[f"{HELPER} modem state"], "modem")
         self.assertEqual(kinds[f"{HELPER} state"], "devices")
         self.assertEqual(kinds[f"{HELPER} radio state"], "radios")
