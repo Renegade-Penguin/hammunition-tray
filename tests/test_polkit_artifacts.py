@@ -456,7 +456,8 @@ def test_modem_has_a_separate_uncached_action_and_general_wrapper_rejects_reset(
     modem = actions['com.chiefgyk3d.hammunition.devctl.modem']
     assert modem.findtext('defaults/allow_active') == 'auth_self'
     assert 'modem' in modem.findtext('message').lower()
-    assert 'modem reset' in wrapper_script('/usr/bin/python3', ENTRY)
+    assert 'HAMMUNITION_WRAPPER=general' in wrapper_script('/usr/bin/python3', ENTRY)
+    assert 'HAMMUNITION_WRAPPER=modem' in wrapper_script('/usr/bin/python3', ENTRY, modem=True)
 
 
 def test_wrapper_refuses_interpreter_in_writable_tree(tmp_path):

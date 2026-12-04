@@ -10,6 +10,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from helper_fakes import FakeRunner
@@ -127,7 +128,8 @@ def _healthy(world: dict[str, Path], result: Result) -> FakeRunner:
 
 
 def _reset(as_root: None, capsys: pytest.CaptureFixture[str]) -> tuple[int, str, str]:
-    code = main(["modem", "reset"])
+    with patch.dict(os.environ, {"HAMMUNITION_WRAPPER": "modem"}):
+        code = main(["modem", "reset"])
     out = capsys.readouterr()
     return code, out.out, out.err
 
@@ -318,7 +320,8 @@ def test_the_lock_is_held_while_the_tool_runs(world: dict[str, Path], as_root: N
         return Result(0, "recovered at rung 2: ok\n")
 
     set_runner(runner)  # type: ignore[arg-type]
-    assert main(["modem", "reset"]) == 0
+    with patch.dict(os.environ, {"HAMMUNITION_WRAPPER": "modem"}):
+        assert main(["modem", "reset"]) == 0
     assert seen == [True, True]  # held for the tool and for the state read after it
 
 

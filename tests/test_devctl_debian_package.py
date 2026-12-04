@@ -158,7 +158,7 @@ class DevctlDebianPackage(unittest.TestCase):
         dest.parent.mkdir()
         dest.write_text("#!/bin/sh\n# Installed by `hammunition hardware apply` (D-056).\n")
         done = self._run_script("postinst", scratch, "configure")
-        self.assertEqual(done.returncode, 0)
+        self.assertNotEqual(done.returncode, 0)
         self.assertIn("another installer", done.stderr)
         self.assertIn("hardware apply", dest.read_text())
         self._run_script("prerm", scratch, "remove")

@@ -302,8 +302,18 @@ def _script(name: str, root: Path, *args: str, path_dir: Path | None = None):
     env = {**os.environ, "HAMMUNITION_DEVCTL_ROOT": str(root), "HAMMUNITION_DEVCTL_SUDO": ""}
     if path_dir is not None:
         env["PATH"] = f"{path_dir}:{env['PATH']}"
+    script = ROOT / name
+    if name == "install.sh" and "--interpreter" not in args:
+        fake_stat = root.parent / "fake-stat"
+        fake_stat.write_text("#!/bin/sh\ncase \"$1\" in -c) echo 0;; *) echo 0 755;; esac\n")
+        fake_stat.chmod(0o755)
+        script = root.parent / "install-test.sh"
+        source = (ROOT / name).read_text().replace('/usr/bin/stat', str(fake_stat))
+        source = source.replace('src="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"', f'src="{ROOT}"')
+        script.write_text(source)
+        script.chmod(0o755)
     return subprocess.run(
-        [str(ROOT / name), *args],
+        [str(script), *args],
         env=env,
         stdin=subprocess.DEVNULL,
         capture_output=True,

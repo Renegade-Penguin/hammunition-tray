@@ -86,8 +86,9 @@ def wrapper_script(interpreter: str, entry: str, *, modem: bool = False) -> str:
         + "# Do not edit: the polkit action at "
         + POLICY_PATH
         + "\n# authorises this exact path, and the next install rewrites this file.\n"
-        + ("[ \"$#\" -eq 0 ] || { echo 'No arguments accepted' >&2; exit 2; }\n" if modem else
-           "[ \"${1-}\" != modem ] || [ \"${2-}\" != reset ] || { echo 'Use the modem recovery wrapper' >&2; exit 2; } # modem reset\n")
+        + ("[ \"$#\" -eq 0 ] || { echo 'No arguments accepted' >&2; exit 2; }\n" if modem else "")
+        + ("HAMMUNITION_WRAPPER=modem\n" if modem else "HAMMUNITION_WRAPPER=general\n")
+        + "export HAMMUNITION_WRAPPER\n"
         + "interpreter=" + shlex.quote(interpreter) + "\n"
         + "resolved=$(/usr/bin/realpath -e -- \"$interpreter\") || exit 1\n"
         + "for path in \"$interpreter\" \"$resolved\"; do\n"
