@@ -166,11 +166,10 @@ sudo apt install ./hammunition-devctl_*_all.deb     # its postinst writes the wr
 hammunition install hammunition-tray                # the engine's catalog unit
 ```
 
-The wrapper runs `/usr/bin/python3` by default. The `time` verbs belong to
-the engine (`hammunition.gpstime`), so they answer "the Hammunition engine is
-not installed" unless the wrapper's interpreter can import it: install with
-`./install.sh --helper-only --interpreter /path/to/engine/venv/bin/python`
-(the engine's installer does this) and they work.
+The wrapper runs `/usr/bin/python3` by default. An alternative interpreter,
+its resolved target and all ancestor directories must be owned by root and
+not group- or other-writable. The `time` verbs require the Hammunition engine
+to be importable by that trusted interpreter.
 
 **How the engine calls it**: by path, `/usr/local/libexec/hammunition-devctl`,
 as the tray does: `state`, `services state` and `radio state` directly; `park`,
@@ -270,13 +269,13 @@ tick (5 s by default) runs `state`, `time state`, `services state`,
 | a **system** service (running or login) | `/usr/bin/pkexec HELPER services start\|stop\|enable\|disable NAME` | one, the same polkit action |
 | a **user** service (running or login) | `HELPER services start\|stop\|enable\|disable NAME` | none: `systemctl --user` as you |
 | a radio | `HELPER radio on\|off wwan\|wifi\|bluetooth` | none: polkit already lets an active session do it |
-| **Reset modem** | `/usr/bin/pkexec HELPER modem reset` | one, the same polkit action: an active local session asks for its own password; an inactive or remote one needs an administrator |
+| **Reset modem** | `/usr/bin/pkexec /usr/local/libexec/hammunition-devctl-modem` | a separate, uncached polkit action: an active local session asks for its own password; an inactive or remote one needs an administrator |
 | the uplink | `HELPER uplink auto` or `HELPER uplink cell-first --for DURATION` | none: the manager runs as you; never pkexec or sudo |
 
 **Reset modem.** The Plasma applet shows a *Modem* group when ModemManager
 lists a modem, and *Modem not detected* when it lists none while a Quectel
 device (USB vendor `2c7c`, found by id, never by bus path) is on the USB bus.
-Both offer **Reset modem**, which runs `HELPER modem reset` through pkexec and
+Both offer **Reset modem**, which runs `/usr/local/libexec/hammunition-devctl-modem` through pkexec and
 shows what came of it: recovered (and at which step), still down, a full power
 cycle needed, timed out, the recovery tool not installed, refused, or already
 running. The verb takes no arguments and runs one fixed command, the root-owned

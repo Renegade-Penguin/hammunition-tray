@@ -29,8 +29,21 @@ def _script(name: str, root: Path, *args: str, stdin: int | None = subprocess.DE
         "HAMMUNITION_DEVCTL_ROOT": str(root),
         "HAMMUNITION_DEVCTL_SUDO": "",
     }
+    script = ROOT / name
+    if name == "install.sh":
+        # Substitute only the ownership lookup in a scratch copy: user namespaces
+        # remap uid 0 to 65534. Production still uses /usr/bin/stat unchanged.
+        fake_stat = root.parent / "fake-stat"
+        fake_stat.write_text("#!/bin/sh\ncase \"$1\" in -c) echo 0;; *) echo 0 755;; esac\n")
+        fake_stat.chmod(0o755)
+        script = root.parent / "install-test.sh"
+        source = (ROOT / name).read_text()
+        source = source.replace('/usr/bin/stat', str(fake_stat))
+        source = source.replace('src="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"', f'src="{ROOT}"')
+        script.write_text(source)
+        script.chmod(0o755)
     return subprocess.run(
-        [str(ROOT / name), *args],
+        [str(script), *args],
         env=env,
         stdin=stdin,
         capture_output=True,

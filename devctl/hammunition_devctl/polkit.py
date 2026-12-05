@@ -50,7 +50,7 @@ ACTION_ID = "com.chiefgyk3d.hammunition.devctl"
 POLICY_PATH = f"/usr/share/polkit-1/actions/{ACTION_ID}.policy"
 
 
-def wrapper_script(interpreter: str, entry: str) -> str:
+def wrapper_script(interpreter: str, entry: str, *, modem: bool = False) -> str:
     """A small POSIX shell wrapper that execs the helper's entry point.
 
     Needed because polkit annotates an *absolute executable path* and the
@@ -86,8 +86,24 @@ def wrapper_script(interpreter: str, entry: str) -> str:
         + "# Do not edit: the polkit action at "
         + POLICY_PATH
         + "\n# authorises this exact path, and the next install rewrites this file.\n"
-        "cd /\n"
-        "exec " + shlex.quote(interpreter) + " -I " + shlex.quote(entry) + ' "$@"\n'
+        + ("[ \"$#\" -eq 0 ] || { echo 'No arguments accepted' >&2; exit 2; }\n" if modem else "")
+        + ("HAMMUNITION_WRAPPER=modem\n" if modem else "HAMMUNITION_WRAPPER=general\n")
+        + "export HAMMUNITION_WRAPPER\n"
+        + "interpreter=" + shlex.quote(interpreter) + "\n"
+        + "resolved=$(/usr/bin/realpath -e -- \"$interpreter\") || exit 1\n"
+        + "for path in \"$interpreter\" \"$resolved\"; do\n"
+        + "  while :; do\n"
+        + "    owner=$(/usr/bin/stat -c %u -- \"$path\") || exit 1\n"
+        + "    [ \"$owner\" = 0 ] || { echo 'Unsafe interpreter; use a root-owned interpreter such as /usr/bin/python3' >&2; exit 1; }\n"
+        + "    info=$(/usr/bin/stat -Lc '%u %a' -- \"$path\") || exit 1\n"
+        + "    owner=${info%% *}; mode=${info#* }\n"
+        + "    [ \"$owner\" = 0 ] && [ $((0$mode & 022)) -eq 0 ] || { echo 'Unsafe interpreter; use a root-owned interpreter such as /usr/bin/python3' >&2; exit 1; }\n"
+        + "    [ \"$path\" = / ] && break\n"
+        + "    path=${path%/*}; [ -n \"$path\" ] || path=/\n"
+        + "  done\n"
+        + "done\n"
+        + "cd /\n"
+        + "exec " + shlex.quote(interpreter) + " -I " + shlex.quote(entry) + (' modem reset\n' if modem else ' \"$@\"\n')
     )
 
 
@@ -119,6 +135,13 @@ def policy_xml() -> str:
       <allow_active>auth_self_keep</allow_active>
     </defaults>
     <annotate key="org.freedesktop.policykit.exec.path">{HELPER_PATH}</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
+  </action>
+  <action id="{ACTION_ID}.modem">
+    <description>Recover the modem</description>
+    <message>Authentication is required for modem recovery</message>
+    <defaults><allow_any>auth_admin</allow_any><allow_inactive>auth_admin</allow_inactive><allow_active>auth_self</allow_active></defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">{HELPER_PATH}-modem</annotate>
     <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
   </action>
 </policyconfig>

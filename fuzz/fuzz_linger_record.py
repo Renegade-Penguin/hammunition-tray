@@ -32,11 +32,23 @@ def TestOneInput(data: bytes) -> None:
 
     interpreter = fdp.ConsumeUnicodeNoSurrogates(48)
     entry = fdp.ConsumeUnicodeNoSurrogates(48)
-    script = polkit.wrapper_script(interpreter, entry)
-    # Reading the whole script as a shell would (comments dropped, quotes honoured), what is
-    # left must be `cd /` and one exec of exactly the two words given, nothing smuggled in.
-    words = shlex.split(script, comments=True)
-    assert words == ["cd", "/", "exec", interpreter, "-I", entry, "$@"], words
+    for modem in (False, True):
+        script = polkit.wrapper_script(interpreter, entry, modem=modem)
+        # Reading the whole script as a shell would (comments dropped, quotes honoured), the
+        # fixed checks must be word for word what a benign render gives, with only the
+        # `interpreter=` assignment carrying the input, and the last words must be exactly
+        # the one exec of the two words given. Nothing is smuggled in.
+        words = shlex.split(script, comments=True)
+        base = shlex.split(polkit.wrapper_script("/i", "/e", modem=modem), comments=True)
+        tail = ["cd", "/", "exec", interpreter, "-I", entry] + (["modem", "reset"] if modem else ["$@"])
+        assert len(words) == len(base), words
+        assert words[-len(tail):] == tail, words
+        head, base_head = words[: -len(tail)], base[: -len(tail)]
+        for got, want in zip(head, base_head):
+            if want == "interpreter=/i":
+                assert got == "interpreter=" + interpreter, got
+            else:
+                assert got == want, (got, want)
 
 
 if __name__ == "__main__":

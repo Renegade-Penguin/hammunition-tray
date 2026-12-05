@@ -11,6 +11,8 @@ case "$1" in
         if [ -e "$dest" ] && grep -qxF "$mark" "$dest"; then
             rm -f "$dest"
         fi
+        dest=/usr/local/libexec/hammunition-devctl-modem
+        if [ -e "$dest" ] && grep -qxF "$mark" "$dest"; then rm -f "$dest"; fi
         ;;
 esac
 

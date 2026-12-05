@@ -28,9 +28,9 @@ def main(argv: list[str]) -> int:
     if argv[:1] == ["policy"] and len(argv) == 1:
         sys.stdout.write(policy_xml())
         return 0
-    if argv[:1] == ["wrapper"] and len(argv) == 3:
+    if argv[:1] in (["wrapper"], ["modem-wrapper"]) and len(argv) == 3:
         sys.stdout.write(
-            wrapper_script(_absolute("INTERPRETER", argv[1]), _absolute("ENTRY", argv[2]))
+            wrapper_script(_absolute("INTERPRETER", argv[1]), _absolute("ENTRY", argv[2]), modem=argv[0] == "modem-wrapper")
         )
         return 0
     print(__doc__, file=sys.stderr)

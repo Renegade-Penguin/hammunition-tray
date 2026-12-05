@@ -1,0 +1,21 @@
+#!/bin/sh
+# hammunition-devctl: refuse before anything is unpacked. The polkit policy this
+# package ships authorises the two wrappers below, so a wrapper another installer
+# wrote must stop the install before the policy lands, not after (a postinst runs
+# once the files are already in place).
+set -e
+
+mark='# Installed by hammunition-tray (hammunition-devctl, D-056).'
+
+case "$1" in
+    install | upgrade)
+        for dest in /usr/local/libexec/hammunition-devctl /usr/local/libexec/hammunition-devctl-modem; do
+            if [ -e "$dest" ] && ! grep -qxF "$mark" "$dest"; then
+                echo "hammunition-devctl: $dest was written by another installer; refusing to install" >&2
+                exit 1
+            fi
+        done
+        ;;
+esac
+
+exit 0
