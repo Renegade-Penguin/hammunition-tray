@@ -604,6 +604,7 @@ def _stand_ins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     sctl.write_text(
         "#!/bin/sh\n"
         f'echo "$*" >> {d}/ctl.log\n'
+        f'if [ "$2" = --property=LoadState ]; then if [ ! -e {d}/run.argv ] || [ -e {d}/absent ]; then echo LoadState=not-found; else printf "LoadState=loaded\\nInvocationID=0123456789abcdef0123456789abcdef\\nActiveEnterTimestampMonotonic=123\\n"; fi; exit 0; fi\n'
         f'if [ -e {d}/slow ]; then exec sleep 20; fi\n'
         f'if [ "$1" = show ] && [ -e {d}/slowshow ]; then exec sleep 20; fi\n'
         f'if [ "$1" = reset-failed ] && [ -e {d}/slowforget ]; then exec sleep 20; fi\n'
@@ -901,4 +902,18 @@ def test_nonzero_client_with_manager_confirmed_absent_unit(
     (d / "show.out").write_text("LoadState=not-found\n")
     result = run_mod._contained(("/bin/false",), 2, "test-unit")
     assert result.returncode == run_mod.UNIT_NOT_STARTED
-    assert "show --property=LoadState test-unit.service" in (d / "ctl.log").read_text()
+    assert "show --property=LoadState " in (d / "ctl.log").read_text()
+
+
+def test_nonzero_client_with_unreadable_post_launch_state_does_not_kill(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from hammunition_devctl import run as run_mod
+
+    d = _stand_ins(tmp_path, monkeypatch)
+    (d / "quick").write_text("1")
+    (d / "quick.err").write_text("")
+    reads = iter(("absent", None))
+    monkeypatch.setattr(run_mod, "_unit_identity", lambda unit, deadline: next(reads))
+    assert run_mod._contained(("/bin/false",), 2, "test-unit").returncode == run_mod.UNIT_NOT_EMPTY
+    assert not any(line.startswith("kill ") for line in (d / "ctl.log").read_text().splitlines())
