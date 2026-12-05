@@ -21,9 +21,9 @@
 #   ./install.sh --no-helper          applet only
 #   ./install.sh --helper-only        the helper only (no Plasma needed)
 #   ./install.sh --interpreter PATH   the Python the wrapper runs (default
-#                                     /usr/bin/python3). Point it at the
-#                                     Hammunition engine's venv python so the
-#                                     helper's `time` verbs can import it.
+#                                     /usr/bin/python3). It and its resolved
+#                                     target and ancestors must be root-owned
+#                                     and not group/other-writable.
 #   ./install.sh --force-helper       replace a wrapper some other installer
 #                                     wrote (the engine's `hardware apply` does)
 #   ./install.sh --yes                do not ask before running sudo
@@ -112,15 +112,20 @@ install_applet() {
 # The first component of PATH (as given, then resolved) that an unprivileged
 # account owns, or nothing. A wrapper that runs a Python from such a tree runs
 # whatever that account puts there, as root.
-non_root_owned_component() {
-    local given="$1" p
-    for p in "${given}" "$(realpath -- "${given}" 2>/dev/null || echo "${given}")"; do
-        while [[ -n "${p}" && "${p}" != "/" && "${p}" != "." ]]; do
-            if [[ "$(stat -c %u -- "${p}" 2>/dev/null || echo 0)" != "0" ]]; then
-                echo "${p}"
-                return 0
+unsafe_interpreter_component() {
+    local given="$1" p info owner mode resolved
+    resolved="$(/usr/bin/realpath -e -- "$given")" || { echo "$given"; return; }
+    for p in "$given" "$resolved"; do
+        while :; do
+            owner="$(/usr/bin/stat -c %u -- "$p")" || { echo "$p"; return; }
+            [[ "$owner" == 0 ]] || { echo "$p"; return; }
+            info="$(/usr/bin/stat -Lc '%u %a' -- "$p")" || { echo "$p"; return; }
+            owner="${info%% *}"; mode="${info#* }"
+            if [[ "$owner" != 0 ]] || (( (8#$mode & 8#022) != 0 )); then
+                echo "$p"; return
             fi
-            p="$(dirname -- "${p}")"
+            [[ "$p" == / ]] && break
+            p="${p%/*}"; [[ -n "$p" ]] || p=/
         done
     done
 }
@@ -150,12 +155,10 @@ install_helper() {
         return 0
     fi
     local risky
-    risky="$(non_root_owned_component "${interpreter}")"
+    risky="$(unsafe_interpreter_component "${interpreter}")"
     if [[ -n "${risky}" ]]; then
-        echo "Note: ${risky} is owned by a non-root account, and the wrapper will run" >&2
-        echo "${interpreter} as root through polkit: whoever owns that tree can run" >&2
-        echo "code as root by editing it. The documented engine install (a venv under" >&2
-        echo "\$HOME) is this shape; the helper refuses a tree any account can write." >&2
+        echo "Unsafe interpreter component: ${risky}. Use a root-owned interpreter such as /usr/bin/python3; it and its ancestors must not be group/other-writable." >&2
+        exit 2
     fi
     if ! "${interpreter}" -c 'import yaml' 2>/dev/null; then
         echo "Note: ${interpreter} cannot import yaml (python3-yaml); the helper" >&2
@@ -171,9 +174,15 @@ install_helper() {
         return 0
     fi
 
+    if [[ -e "${root}${wrapper}-modem" ]] && ! grep -qxF "${mark}" "${root}${wrapper}-modem"; then
+        echo "The modem wrapper at ${wrapper}-modem belongs to another installer; left alone." >&2
+        exit 2
+    fi
+
     tmp="$(mktemp -d)"
     trap 'rm -rf "${tmp:-}"' EXIT
     python3 "${src}/scripts/render_helper_files.py" wrapper "${interpreter}" "${libdir}/hammunition-devctl" >"${tmp}/wrapper"
+    python3 "${src}/scripts/render_helper_files.py" modem-wrapper "${interpreter}" "${libdir}/hammunition-devctl" >"${tmp}/modem-wrapper"
     python3 "${src}/scripts/render_helper_files.py" policy >"${tmp}/policy"
 
     local -a pyfiles=()
@@ -206,6 +215,7 @@ install_helper() {
     "${as_root[@]}" install -m 0755 "${src}/devctl/hammunition-devctl" "${root}${libdir}/hammunition-devctl"
     "${as_root[@]}" install -m 0644 "${pyfiles[@]}" "${root}${libdir}/hammunition_devctl/"
     "${as_root[@]}" install -m 0755 "${tmp}/wrapper" "${root}${wrapper}"
+    "${as_root[@]}" install -m 0755 "${tmp}/modem-wrapper" "${root}${wrapper}-modem"
     "${as_root[@]}" install -m 0644 "${tmp}/policy" "${root}${policy}"
 
     echo "Helper installed. Check it: ${wrapper} --version"

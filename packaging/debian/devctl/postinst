@@ -3,8 +3,8 @@
 # action says it is. The action annotates /usr/local/libexec/hammunition-devctl
 # (a fixed path every front end and the engine call), which is outside what a
 # package owns, so the postinst writes it and the prerm removes it -- and only
-# ever a file that carries this package's mark. A wrapper another installer
-# wrote (the Hammunition engine's `hardware apply` does) is left as it is.
+# ever a file that carries this package's mark. Refuse a foreign wrapper
+# so a stale version cannot retain the general polkit action on upgrade.
 set -e
 
 mark='# Installed by hammunition-tray (hammunition-devctl, D-056).'
@@ -13,15 +13,23 @@ src=/usr/share/hammunition-devctl/wrapper
 
 case "$1" in
     configure)
+        for check in "$dest" "$dest-modem"; do
+            if [ -e "$check" ] && ! grep -qxF "$mark" "$check"; then
+                echo "hammunition-devctl: $check was written by another installer; refusing upgrade" >&2
+                exit 1
+            fi
+        done
+        mkdir -p "$(dirname "$dest")"
+        install -m 0755 "$src" "$dest.new"
+        mv -f "$dest.new" "$dest"
+        dest=/usr/local/libexec/hammunition-devctl-modem
+        src=/usr/share/hammunition-devctl/modem-wrapper
         if [ -e "$dest" ] && ! grep -qxF "$mark" "$dest"; then
-            echo "hammunition-devctl: $dest was written by another installer" >&2
-            echo "  (the Hammunition engine's 'hardware apply' does); left as it is." >&2
-            echo "  Replace it with: sudo install -m 0755 $src $dest" >&2
-        else
-            mkdir -p "$(dirname "$dest")"
-            install -m 0755 "$src" "$dest.new"
-            mv -f "$dest.new" "$dest"
+            echo "hammunition-devctl: $dest was written by another installer; refusing upgrade" >&2
+            exit 1
         fi
+        install -m 0755 "$src" "$dest.new"
+        mv -f "$dest.new" "$dest"
         ;;
 esac
 

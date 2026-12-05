@@ -143,6 +143,9 @@ install -m 0755 "$repo/devctl/hammunition-devctl" "$dshare/hammunition-devctl"
 python3 "$repo/scripts/render_helper_files.py" wrapper /usr/bin/python3 \
     /usr/share/hammunition-devctl/hammunition-devctl > "$dshare/wrapper"
 chmod 0644 "$dshare/wrapper"
+python3 "$repo/scripts/render_helper_files.py" modem-wrapper /usr/bin/python3 \
+    /usr/share/hammunition-devctl/hammunition-devctl > "$dshare/modem-wrapper"
+chmod 0644 "$dshare/modem-wrapper"
 python3 "$repo/scripts/render_helper_files.py" policy \
     > "$dpolkit/com.chiefgyk3d.hammunition.devctl.policy"
 chmod 0644 "$dpolkit/com.chiefgyk3d.hammunition.devctl.policy"
@@ -150,6 +153,7 @@ install -m 0644 "$here/copyright" "$ddoc/copyright"
 install -m 0644 "$repo/README.md" "$ddoc/README.md"
 install -m 0644 "$repo/docs/contract.md" "$ddoc/contract.md"
 install -m 0755 "$here/devctl/postinst" "$dstage/DEBIAN/postinst"
+install -m 0755 "$here/devctl/preinst" "$dstage/DEBIAN/preinst"
 install -m 0755 "$here/devctl/prerm" "$dstage/DEBIAN/prerm"
 
 dsize="$(du -sk --exclude=DEBIAN "$dstage" | cut -f1)"

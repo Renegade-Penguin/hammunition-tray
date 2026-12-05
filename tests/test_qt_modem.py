@@ -95,8 +95,8 @@ class Rules(unittest.TestCase):
         self.assertFalse(controls.modem_reset_enabled(None, False))
 
     def test_the_reset_command_is_one_fixed_argv(self):
-        self.assertEqual(controls.modem_reset_argv(PKEXEC, HELPER), (PKEXEC, [HELPER, "modem", "reset"]))
-        self.assertEqual(logic.modem_reset_argv(), (PKEXEC, [HELPER, "modem", "reset"]))
+        self.assertEqual(controls.modem_reset_argv(PKEXEC, HELPER), (PKEXEC, [HELPER + "-modem"]))
+        self.assertEqual(logic.modem_reset_argv(), (PKEXEC, [HELPER + "-modem"]))
         self.assertEqual(logic.modem_poll_argv(), (HELPER, ["modem", "state"]))
 
 

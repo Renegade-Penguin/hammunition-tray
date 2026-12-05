@@ -92,6 +92,8 @@ class FakeRunner:
         # "radio on|off NAME", always direct.
         if program == HELPER:
             key = " ".join(args)
+        elif args == [HELPER + "-modem"]:
+            key = "modem reset"
         else:
             key = args[1] if args[1] in ("park", "wake") else " ".join(args[1:])
         defaults = {
@@ -496,7 +498,7 @@ class Smoke(unittest.TestCase):
         tray, runner = self.modem_tray("not-detected")
         runner.answers["modem reset"] = ProcResult(started=True, code=0, stdout="outcome: recovered rung=3\n")
         self.action(tray, "Reset modem").trigger()
-        self.assertEqual(runner.calls[0], (PKEXEC, [HELPER, "modem", "reset"]))
+        self.assertEqual(runner.calls[0], (PKEXEC, [HELPER + "-modem"]))
         self.assertIn((HELPER, ["modem", "state"]), runner.calls[1:])
         self.assertIn("Modem recovered (recovery step 3)", self.texts(tray))
 

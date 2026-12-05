@@ -92,6 +92,9 @@ remove_helper() {
         [[ ${answer} == [yY]* ]] || { echo "Helper kept."; return 0; }
     fi
 
+    if [[ -e "${root}${wrapper}-modem" ]] && grep -qxF "${mark}" "${root}${wrapper}-modem"; then
+        "${as_root[@]}" rm -f -- "${root}${wrapper}-modem"
+    fi
     "${as_root[@]}" rm -f -- "${root}${wrapper}" "${root}${policy}"
     "${as_root[@]}" rm -rf -- "${root}${libdir}"
     echo "Helper removed."

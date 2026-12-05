@@ -176,9 +176,10 @@ def test_every_modem_argv_the_qt_tray_builds_is_accepted_by_this_helper(
     poll = logic.modem_poll_argv()
     reset = logic.modem_reset_argv()
     assert poll[0] == logic.HELPER and reset[0] == logic.PKEXEC
-    assert reset[1][0] == logic.HELPER
+    assert reset[1] == [logic.HELPER + "-modem"]
     assert main(list(poll[1])) == 0
-    assert main(list(reset[1][1:])) == 0
+    monkeypatch.setenv("HAMMUNITION_WRAPPER", "modem")
+    assert main(["modem", "reset"]) == 0
     assert seen == ["state", "reset"]
 
 
@@ -223,3 +224,31 @@ def test_the_contract_file_documents_every_verb_the_parser_has() -> None:
         "--version",
     ):
         assert verb in text, verb
+
+
+def test_wrapper_marker_separates_modem_reset(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The current global options exit immediately. Add a non-exiting global
+    # option to exercise the bypass if another one is introduced later.
+    add_argument = devctl.argparse.ArgumentParser.add_argument
+    def add_with_global(parser, *names, **kwargs):
+        result = add_argument(parser, *names, **kwargs)
+        if names == ("--version",):
+            add_argument(parser, "--test-global", action="store_true")
+        return result
+    monkeypatch.setattr(devctl.argparse.ArgumentParser, "add_argument", add_with_global)
+    calls = []
+    monkeypatch.setattr(devctl, "_modem_reset", lambda: calls.append("reset") or 0)
+    monkeypatch.setattr(devctl, "_modem_state", lambda: calls.append("state") or 0)
+    for marker in (None, "general", "unexpected"):
+        if marker is None:
+            monkeypatch.delenv("HAMMUNITION_WRAPPER", raising=False)
+        else:
+            monkeypatch.setenv("HAMMUNITION_WRAPPER", marker)
+        assert main(["modem", "reset"]) == 2
+        assert main(["--test-global", "modem", "reset"]) == 2
+        with pytest.raises(SystemExit):
+            main(["--help", "modem", "reset"])
+    monkeypatch.setenv("HAMMUNITION_WRAPPER", "modem")
+    assert main(["modem", "state"]) == 2
+    assert main(["modem", "reset"]) == 0
+    assert calls == ["reset"]

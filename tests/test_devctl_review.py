@@ -302,8 +302,18 @@ def _script(name: str, root: Path, *args: str, path_dir: Path | None = None):
     env = {**os.environ, "HAMMUNITION_DEVCTL_ROOT": str(root), "HAMMUNITION_DEVCTL_SUDO": ""}
     if path_dir is not None:
         env["PATH"] = f"{path_dir}:{env['PATH']}"
+    script = ROOT / name
+    if name == "install.sh" and "--interpreter" not in args:
+        fake_stat = root.parent / "fake-stat"
+        fake_stat.write_text("#!/bin/sh\ncase \"$1\" in -c) echo 0;; *) echo 0 755;; esac\n")
+        fake_stat.chmod(0o755)
+        script = root.parent / "install-test.sh"
+        source = (ROOT / name).read_text().replace('/usr/bin/stat', str(fake_stat))
+        source = source.replace('src="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"', f'src="{ROOT}"')
+        script.write_text(source)
+        script.chmod(0o755)
     return subprocess.run(
-        [str(ROOT / name), *args],
+        [str(script), *args],
         env=env,
         stdin=subprocess.DEVNULL,
         capture_output=True,
@@ -359,7 +369,7 @@ def test_a_reinstall_leaves_no_file_an_older_version_shipped(tmp_path: Path) -> 
     assert not stale.exists()
 
 
-def test_install_sh_warns_about_an_interpreter_a_user_owns(tmp_path: Path) -> None:
+def test_install_sh_refuses_an_interpreter_a_user_owns(tmp_path: Path) -> None:
     """A wrapper that runs a Python (and, through the `time` verbs, an engine)
     from a tree an unprivileged account can edit is the escalation the
     runtime gate exists for; saying so at install time is the first line."""
@@ -367,8 +377,8 @@ def test_install_sh_warns_about_an_interpreter_a_user_owns(tmp_path: Path) -> No
     interp.parent.mkdir(parents=True)
     interp.symlink_to(sys.executable)
     done = _script("install.sh", tmp_path / "root", "--helper-only", "--yes", "--interpreter", str(interp))
-    assert done.returncode == 0
-    assert "owned by a non-root account" in done.stderr
+    assert done.returncode == 2
+    assert "root-owned interpreter" in done.stderr
 
 
 # A deeply nested flow mapping makes PyYAML recurse until RecursionError. The

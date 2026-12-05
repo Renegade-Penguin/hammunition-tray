@@ -341,7 +341,7 @@ function modemResetEnabled(row, acting) {
 
 // Always through pkexec by its path, and nothing else on the line.
 function modemResetArgv(pkexec, helper) {
-    return [pkexec, helper, "modem", "reset"];
+    return [pkexec, helper + "-modem"];
 }
 
 // What a finished `pkexec HELPER modem reset` says, as {message, error}. The

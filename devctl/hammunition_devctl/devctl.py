@@ -630,6 +630,11 @@ def main(argv: list[str] | None = None) -> int:
     time_sub.add_parser("state", help="JSON: the mode, the GPS, and what the clock follows")
 
     args = parser.parse_args(argv)
+    marker = os.environ.get("HAMMUNITION_WRAPPER")
+    is_reset = args.verb == "modem" and args.modem_verb == "reset"
+    if (is_reset and marker != "modem") or (marker == "modem" and not is_reset):
+        print("This command requires its designated wrapper", file=sys.stderr)
+        return 2
     if args.verb == "time":
         if args.time_verb == "state":
             return _time_state()
