@@ -153,6 +153,7 @@ install -m 0644 "$here/copyright" "$ddoc/copyright"
 install -m 0644 "$repo/README.md" "$ddoc/README.md"
 install -m 0644 "$repo/docs/contract.md" "$ddoc/contract.md"
 install -m 0755 "$here/devctl/postinst" "$dstage/DEBIAN/postinst"
+install -m 0755 "$here/devctl/preinst" "$dstage/DEBIAN/preinst"
 install -m 0755 "$here/devctl/prerm" "$dstage/DEBIAN/prerm"
 
 dsize="$(du -sk --exclude=DEBIAN "$dstage" | cut -f1)"

@@ -13,21 +13,23 @@ src=/usr/share/hammunition-devctl/wrapper
 
 case "$1" in
     configure)
-        if [ -e "$dest" ] && ! grep -qxF "$mark" "$dest"; then
-            echo "hammunition-devctl: $dest was written by another installer; refusing upgrade" >&2
-            exit 1
-        fi
+        for check in "$dest" "$dest-modem"; do
+            if [ -e "$check" ] && ! grep -qxF "$mark" "$check"; then
+                echo "hammunition-devctl: $check was written by another installer; refusing upgrade" >&2
+                exit 1
+            fi
+        done
         mkdir -p "$(dirname "$dest")"
         install -m 0755 "$src" "$dest.new"
         mv -f "$dest.new" "$dest"
         dest=/usr/local/libexec/hammunition-devctl-modem
         src=/usr/share/hammunition-devctl/modem-wrapper
-        if [ ! -e "$dest" ] || grep -qxF "$mark" "$dest"; then
-            install -m 0755 "$src" "$dest.new"
-            mv -f "$dest.new" "$dest"
-        else
-            echo "hammunition-devctl: $dest belongs to another installer; left alone" >&2
+        if [ -e "$dest" ] && ! grep -qxF "$mark" "$dest"; then
+            echo "hammunition-devctl: $dest was written by another installer; refusing upgrade" >&2
+            exit 1
         fi
+        install -m 0755 "$src" "$dest.new"
+        mv -f "$dest.new" "$dest"
         ;;
 esac
 

@@ -97,7 +97,7 @@ class DevctlDebianPackage(unittest.TestCase):
             self.assertEqual(mode, want, line)
 
     def test_the_maintainer_scripts_are_executable_and_posix_sh(self):
-        for name in ("postinst", "prerm"):
+        for name in ("preinst", "postinst", "prerm"):
             path = self.control / name
             self.assertTrue(os.access(path, os.X_OK), name)
             self.assertEqual(path.read_text().splitlines()[0], "#!/bin/sh")
@@ -163,6 +163,31 @@ class DevctlDebianPackage(unittest.TestCase):
         self.assertIn("hardware apply", dest.read_text())
         self._run_script("prerm", scratch, "remove")
         self.assertTrue(dest.exists())
+
+    def test_a_foreign_modem_wrapper_stops_both_scripts_and_is_not_replaced(self):
+        scratch = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, scratch)
+        dest = scratch / "libexec" / "hammunition-devctl-modem"
+        dest.parent.mkdir()
+        dest.write_text("#!/bin/sh\n# someone else's wrapper\n")
+        for script, action in (("preinst", "install"), ("postinst", "configure")):
+            done = self._run_script(script, scratch, action)
+            self.assertNotEqual(done.returncode, 0, script)
+            self.assertIn("another installer", done.stderr, script)
+        self.assertIn("someone else", dest.read_text())
+        # postinst wrote nothing before refusing
+        self.assertFalse((scratch / "libexec" / "hammunition-devctl").exists())
+
+    def test_preinst_refuses_a_foreign_general_wrapper_and_passes_a_clean_host(self):
+        scratch = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, scratch)
+        self.assertEqual(self._run_script("preinst", scratch, "install").returncode, 0)
+        dest = scratch / "libexec" / "hammunition-devctl"
+        dest.parent.mkdir()
+        dest.write_text("#!/bin/sh\n# foreign\n")
+        self.assertNotEqual(self._run_script("preinst", scratch, "upgrade", "0.5.0").returncode, 0)
+        dest.write_text(f"#!/bin/sh\n{MARK}\n")
+        self.assertEqual(self._run_script("preinst", scratch, "upgrade", "0.5.0").returncode, 0)
 
     def test_an_upgrade_keeps_the_wrapper(self):
         scratch = Path(tempfile.mkdtemp())
