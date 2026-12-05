@@ -45,7 +45,9 @@ def TestOneInput(data: bytes) -> None:
         assert words[-len(tail):] == tail, words
         head, base_head = words[: -len(tail)], base[: -len(tail)]
         for got, want in zip(head, base_head):
-            if want == "interpreter=/i":
+            if want == "entry=/e":
+                assert got == "entry=" + entry, got
+            elif want == "interpreter=/i":
                 assert got == "interpreter=" + interpreter, got
             else:
                 assert got == want, (got, want)

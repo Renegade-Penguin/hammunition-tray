@@ -141,9 +141,11 @@ prints one JSON object with the 13 keys `mode`, `mode_set`, `daemon`, `gps`,
 `hammunition.gpstime` when it can import it and otherwise exits 2 with
 `error: the Hammunition engine is not installed ...`. As root it imports the
 engine only from a tree no account but its owner can write (the same D-056
-rule the helper's own package gets: refused when group- or other-writable,
-a `warning:` when one non-root account owns it); a refused import answers
-the same exit 2. A front end already
+rule for engine imports: refused when group- or other-writable,
+a `warning:` when one non-root account owns it). The wrapper checks the
+interpreter, entry and helper package paths and their unresolved and resolved
+ancestors before Python starts: each must be root-owned and not group- or
+other-writable. A refused engine import answers exit 2. A front end already
 treats exit 2 from `time state` as "update or install Hammunition". Whether
 the engine is importable depends on the interpreter the wrapper runs
 (`install.sh --interpreter`).

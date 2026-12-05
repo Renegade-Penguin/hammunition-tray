@@ -90,18 +90,33 @@ def wrapper_script(interpreter: str, entry: str, *, modem: bool = False) -> str:
         + ("HAMMUNITION_WRAPPER=modem\n" if modem else "HAMMUNITION_WRAPPER=general\n")
         + "export HAMMUNITION_WRAPPER\n"
         + "interpreter=" + shlex.quote(interpreter) + "\n"
-        + "resolved=$(/usr/bin/realpath -e -- \"$interpreter\") || exit 1\n"
-        + "for path in \"$interpreter\" \"$resolved\"; do\n"
+        + "entry=" + shlex.quote(entry) + "\n"
+        + 'package=${entry%/*}/hammunition_devctl\n'
+        + "check_chain() {\n"
+        + '  path=$1\n'
+        + "    while :; do\n"
+        + '      owner=$(/usr/bin/stat -c %u -- "$path") || exit 1\n'
+        + '      [ "$owner" = 0 ] || { echo "Unsafe helper path: $path is not root-owned" >&2; exit 1; }\n'
+        + "      info=$(/usr/bin/stat -Lc '%u %a' -- \"$path\") || exit 1\n"
+        + '      owner=${info%% *}; mode=${info#* }\n'
+        + '      [ "$owner" = 0 ] && [ $((0$mode & 022)) -eq 0 ] || { echo "Unsafe helper path: $path has unsafe ownership or permissions" >&2; exit 1; }\n'
+        + '      [ "$path" = / ] && break\n'
+        + '      path=${path%/*}; [ -n "$path" ] || path=/\n'
+        + "    done\n"
+        + "}\n"
+        + "check_path() {\n"
+        + '  component=$1\n'
         + "  while :; do\n"
-        + "    owner=$(/usr/bin/stat -c %u -- \"$path\") || exit 1\n"
-        + "    [ \"$owner\" = 0 ] || { echo 'Unsafe interpreter; use a root-owned interpreter such as /usr/bin/python3' >&2; exit 1; }\n"
-        + "    info=$(/usr/bin/stat -Lc '%u %a' -- \"$path\") || exit 1\n"
-        + "    owner=${info%% *}; mode=${info#* }\n"
-        + "    [ \"$owner\" = 0 ] && [ $((0$mode & 022)) -eq 0 ] || { echo 'Unsafe interpreter; use a root-owned interpreter such as /usr/bin/python3' >&2; exit 1; }\n"
-        + "    [ \"$path\" = / ] && break\n"
-        + "    path=${path%/*}; [ -n \"$path\" ] || path=/\n"
+        + '    resolved=$(/usr/bin/realpath -e -- "$component") || { echo "Unsafe helper path: cannot resolve $component" >&2; exit 1; }\n'
+        + '    check_chain "$component"\n'
+        + '    check_chain "$resolved"\n'
+        + '    [ "$component" = / ] && break\n'
+        + '    component=${component%/*}; [ -n "$component" ] || component=/\n'
         + "  done\n"
-        + "done\n"
+        + "}\n"
+        + 'check_path "$interpreter"\n'
+        + 'check_path "$entry"\n'
+        + 'check_path "$package"\n'
         + "cd /\n"
         + "exec " + shlex.quote(interpreter) + " -I " + shlex.quote(entry) + (' modem reset\n' if modem else ' \"$@\"\n')
     )
