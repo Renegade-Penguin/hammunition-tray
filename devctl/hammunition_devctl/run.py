@@ -234,11 +234,15 @@ def _contained(argv: Sequence[str], timeout: int, unit: str) -> Result:
     else:
         end = time.monotonic() + window
     wait_until = end - METADATA_S - CLEANUP_S
-    if timed_out:
+    # The client's diagnostics do not prove whether the manager started a unit.
+    active = _systemctl("is-active", f"{unit}.service", deadline=wait_until)
+    status = active.stdout.strip() if active is not None else ""
+    if not timed_out and proc.returncode != 0 and status == "unknown":
+        state = _systemctl("show", "--property=LoadState", f"{unit}.service", deadline=wait_until)
+        if state is not None and state.returncode == 0 and state.stdout.strip() == "LoadState=not-found":
+            return Result(UNIT_NOT_STARTED, "", f"{SYSTEMD_RUN}: the unit did not start")
+    if timed_out or status not in ("inactive", "failed"):
         _kill_unit(unit, wait_until)
-    elif proc.returncode != 0 and "Running as unit:" not in err:
-        # systemd-run never started it: there is no unit to wait for
-        return Result(UNIT_NOT_STARTED, "", f"{SYSTEMD_RUN}: the unit did not start")
     if client_stuck or not _await_empty(unit, wait_until):
         return Result(UNIT_NOT_EMPTY, "", f"{unit}: still running after being killed")
     now = time.monotonic()
