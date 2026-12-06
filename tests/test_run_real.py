@@ -165,8 +165,19 @@ def test_a_unit_name_already_in_use_is_refused_and_not_started(tmp_path: Path, u
         second = run(_script(tmp_path, "echo hi\n"), timeout=20, unit=unit)
         assert second.returncode == run_mod.UNIT_NOT_STARTED
         assert "hi" not in second.stdout
+        assert subprocess.run(["systemctl", "--user", "is-active", "--quiet", f"{unit}.service"], env=env, check=False, timeout=20).returncode == 0
     finally:
         subprocess.run(["systemctl", "--user", "kill", "--signal=SIGKILL", f"{unit}.service"], env=env, check=False, timeout=20)
+
+
+def test_unknown_unit_state_never_kills(monkeypatch: pytest.MonkeyPatch, unit: str) -> None:
+    calls: list[tuple[str, ...]] = []
+    def unknown(*args: str, deadline: float) -> None:
+        calls.append(args)
+        return None
+    monkeypatch.setattr(run_mod, "_systemctl", unknown)
+    assert run(("/bin/true",), timeout=5, unit=unit).returncode == run_mod.UNIT_NOT_EMPTY
+    assert not any(call[0] == "kill" for call in calls)
 
 
 def test_a_timeout_without_a_unit_is_refused_not_run_uncontained(tmp_path: Path) -> None:

@@ -502,20 +502,17 @@ def _refuse_or_warn_if_unsafe() -> int | None:
     ``None`` to continue. Only called once the caller has confirmed this
     process is really running as root.
 
-    Fix round 2: round 1 refused outright on *either* fact, which broke the
-    project's own documented install -- a venv under `$HOME` is always
-    owned by one specific non-root account, never by root, so the check
-    fired on every single privileged invocation in the worktree the review
-    measured. Only a component writable by *any* local account (not just its
-    owner) is the real escalation and gets refused; a component merely owned
-    by one non-root account is disclosed with a warning and the process
-    proceeds, the same distinction `hardware apply` makes at install time.
+    Wrapped root invocations also refuse non-root ownership as defense in depth.
+    Direct root invocations retain the existing warning for that condition.
     """
     interpreter, package = _runtime_writability_findings()
     refusing = [
         f
         for f in (interpreter, package)
-        if f is not None and f.risk is WritabilityRisk.GROUP_OR_OTHER_WRITABLE
+        if f is not None and (
+            f.risk is WritabilityRisk.GROUP_OR_OTHER_WRITABLE
+            or (os.environ.get("HAMMUNITION_WRAPPER") and f.risk is WritabilityRisk.OWNED_BY_NON_ROOT)
+        )
     ]
     if refusing:
         print(

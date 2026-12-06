@@ -604,3 +604,11 @@ def test_linger_handler_uses_the_plan(as_root: None, monkeypatch: pytest.MonkeyP
     assert any(a[:2] == ("/usr/bin/loginctl", "enable-linger") for a in ran)
     back = linger_mod.read_record(path=record)
     assert back is not None and back.enabled_by_us is True
+
+
+def test_wrapper_root_refuses_non_root_owned_package(monkeypatch, capsys):
+    monkeypatch.setenv("HAMMUNITION_WRAPPER", "general")
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(devctl, "_runtime_writability_findings", lambda: (None, WritabilityFinding("/user/package", WritabilityRisk.OWNED_BY_NON_ROOT)))
+    assert main(["state"]) == devctl.EXIT_UNPLANNABLE
+    assert "refusing" in capsys.readouterr().err

@@ -471,3 +471,49 @@ def test_wrapper_refuses_interpreter_in_writable_tree(tmp_path):
     result = subprocess.run(['/bin/sh', str(wrapper)], capture_output=True, text=True)
     assert result.returncode != 0
     assert 'EXECUTED' not in result.stdout
+
+
+def test_wrapper_checks_entry_and_package_chains(tmp_path):
+    """Exercise both wrappers before their interpreter can run."""
+    import subprocess
+
+    interpreter = tmp_path / "python"
+    interpreter.write_text("#!/bin/sh\necho EXECUTED\n")
+    interpreter.chmod(0o755)
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    entry = tree / "hammunition-devctl"
+    entry.touch()
+    package = tree / "hammunition_devctl"
+    package.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(tree, target_is_directory=True)
+    shim = tmp_path / "stat-shim"
+    shim.write_text('''#!/bin/sh
+for arg do path=$arg; done
+if [ "$path" = "$BAD_PATH" ]; then
+    case "$1" in -Lc) echo "${BAD_OWNER:-0} ${BAD_MODE:-755}";; *) echo "${BAD_OWNER:-0}";; esac
+else
+    case "$1" in -Lc) echo "0 755";; *) echo 0;; esac
+fi
+''')
+    shim.chmod(0o755)
+    cases = [
+        (entry, entry, "1000", "755"),  # entry ownership
+        (entry, package, "1000", "755"),  # imported package ownership
+        (entry, tree, "0", "775"),  # unresolved ancestor permissions
+        (link / entry.name, tree, "1000", "755"),  # resolved symlink target
+        (entry, tree, "0", "757"),  # other-writable ancestor
+        (entry, None, "0", "755"),  # trusted chain reaches interpreter
+    ]
+    for modem in (False, True):
+        for selected_entry, bad, owner, mode in cases:
+            wrapper = tmp_path / "wrapper"
+            wrapper.write_text(wrapper_script(str(interpreter), str(selected_entry), modem=modem).replace('/usr/bin/stat', str(shim)))
+            env = dict(os.environ, BAD_PATH=str(bad or ""), BAD_OWNER=owner, BAD_MODE=mode)
+            result = subprocess.run(['/bin/sh', str(wrapper)], env=env, capture_output=True, text=True, timeout=10)
+            if bad is None:
+                assert result.returncode == 0 and 'EXECUTED' in result.stdout
+            else:
+                assert result.returncode == 1 and 'Unsafe helper path' in result.stderr
+                assert 'EXECUTED' not in result.stdout

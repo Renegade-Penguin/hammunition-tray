@@ -595,7 +595,7 @@ def _stand_ins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         "#!/bin/sh\n"
         f'printf "%s\\n" "$@" > {d}/run.argv\n'
         f"env > {d}/run.env\n"
-        "echo 'Running as unit: stand-in.service' >&2\n"
+        f'if [ ! -e {d}/silent ]; then echo "Running as unit: stand-in.service" >&2; fi\n'
         # "quick": the client returns at once with the exit status and stderr in `quick`
         f'if [ -e {d}/quick ]; then echo "$(cat {d}/quick.err)" >&2; exit "$(cat {d}/quick)"; fi\n'
         "exec sleep 600\n"
@@ -604,12 +604,13 @@ def _stand_ins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     sctl.write_text(
         "#!/bin/sh\n"
         f'echo "$*" >> {d}/ctl.log\n'
+        f'if [ "$2" = --property=LoadState ]; then if [ ! -e {d}/run.argv ] || [ -e {d}/absent ]; then echo LoadState=not-found; else printf "LoadState=loaded\\nInvocationID=0123456789abcdef0123456789abcdef\\nActiveEnterTimestampMonotonic=123\\n"; fi; exit 0; fi\n'
         f'if [ -e {d}/slow ]; then exec sleep 20; fi\n'
         f'if [ "$1" = show ] && [ -e {d}/slowshow ]; then exec sleep 20; fi\n'
         f'if [ "$1" = reset-failed ] && [ -e {d}/slowforget ]; then exec sleep 20; fi\n'
         'case "$1" in\n'
         f'  show) cat {d}/show.out 2>/dev/null ;;\n'
-        f'  is-active) if [ -e {d}/stopped ]; then echo inactive; exit 3; else echo active; fi ;;\n'
+        f'  is-active) if [ -e {d}/absent ]; then echo unknown; exit 4; elif [ -e {d}/stopped ]; then echo inactive; exit 3; else echo active; fi ;;\n'
         "esac\n"
     )
     for f in (srun, sctl):
@@ -851,3 +852,68 @@ def test_a_record_that_cannot_be_read_in_time_is_the_honest_outcome_not_a_guesse
     code, out, _ = _reset(as_root, capsys)
     assert (code, out) == (1, "outcome: still-down\n")
     assert time.monotonic() - started < 3, "the read was cut at its share of the deadline"
+
+
+def test_nonzero_silent_client_keeps_lock_until_unit_is_stopped(
+    world: dict[str, Path], as_root: None, capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import threading
+    import time
+
+    d = _stand_ins(tmp_path, monkeypatch)
+    (d / "silent").write_text("")
+    (d / "quick").write_text("1")
+    (d / "quick.err").write_text("")
+    _usb(world, "1-4", "2c7c")
+    set_runner(None)
+    observed: list[bool] = []
+
+    def stop_after_kill() -> None:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if (d / "ctl.log").exists() and "kill " in (d / "ctl.log").read_text():
+                observed.append(_lock_held())
+                (d / "stopped").write_text("")
+                return
+            time.sleep(0.01)
+
+    watcher = threading.Thread(target=stop_after_kill)
+    watcher.start()
+    _reset(as_root, capsys)
+    watcher.join()
+    assert observed == [True]
+    assert not _lock_held()
+    calls = (d / "ctl.log").read_text().splitlines()
+    kill = next(i for i, call in enumerate(calls) if call.startswith("kill "))
+    assert any(call.startswith("is-active ") for call in calls[kill + 1:])
+
+
+def test_nonzero_client_with_manager_confirmed_absent_unit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from hammunition_devctl import run as run_mod
+
+    d = _stand_ins(tmp_path, monkeypatch)
+    (d / "silent").write_text("")
+    (d / "quick").write_text("1")
+    (d / "quick.err").write_text("")
+    (d / "absent").write_text("")
+    (d / "show.out").write_text("LoadState=not-found\n")
+    result = run_mod._contained(("/bin/false",), 2, "test-unit")
+    assert result.returncode == run_mod.UNIT_NOT_STARTED
+    assert "show --property=LoadState " in (d / "ctl.log").read_text()
+
+
+def test_nonzero_client_with_unreadable_post_launch_state_does_not_kill(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from hammunition_devctl import run as run_mod
+
+    d = _stand_ins(tmp_path, monkeypatch)
+    (d / "quick").write_text("1")
+    (d / "quick.err").write_text("")
+    reads = iter(("absent", None))
+    monkeypatch.setattr(run_mod, "_unit_identity", lambda unit, deadline: next(reads))
+    assert run_mod._contained(("/bin/false",), 2, "test-unit").returncode == run_mod.UNIT_NOT_EMPTY
+    assert not any(line.startswith("kill ") for line in (d / "ctl.log").read_text().splitlines())

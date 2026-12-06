@@ -146,6 +146,25 @@ def _kill_unit(unit: str, deadline: float) -> None:
     _systemctl("kill", "--kill-whom=all", "--signal=SIGKILL", f"{unit}.service", deadline=deadline)
 
 
+def _unit_identity(unit: str, deadline: float) -> tuple[str, str] | str | None:
+    """Return absent, a loaded invocation identity, or None if unreadable."""
+    done = _systemctl("show", "--property=LoadState", "--property=InvocationID",
+                      "--property=ActiveEnterTimestampMonotonic", f"{unit}.service", deadline=deadline)
+    if done is None or done.returncode != 0:
+        return None
+    lines = done.stdout.splitlines()
+    props = dict(line.partition("=")[::2] for line in lines if "=" in line)
+    if len(props) != len(lines):
+        return None
+    if props.get("LoadState") == "not-found":
+        return "absent"
+    invocation = props.get("InvocationID", "")
+    entered = props.get("ActiveEnterTimestampMonotonic", "")
+    if props.get("LoadState") == "loaded" and len(invocation) == 32 and all(c in "0123456789abcdef" for c in invocation) and entered.isascii() and entered.isdecimal():
+        return (invocation, entered)
+    return None
+
+
 def _main_was_sigkilled(unit: str, deadline: float) -> bool:
     """Whether the unit's main process died of SIGKILL, from the manager's own
     record of the unit (``ExecMainCode`` 2 is "killed", ``ExecMainStatus`` the
@@ -183,6 +202,11 @@ def _contained(argv: Sequence[str], timeout: int, unit: str) -> Result:
     seen stopped within its share is :data:`UNIT_NOT_EMPTY`, never a quiet
     success."""
     _forget(unit, time.monotonic() + CALL_CAP_S)
+    before = _unit_identity(unit, time.monotonic() + CALL_CAP_S)
+    if before is None:
+        return Result(UNIT_NOT_EMPTY, "", f"{unit}: unit state unknown")
+    if before != "absent":
+        return Result(UNIT_NOT_STARTED, "", f"{SYSTEMD_RUN}: unit name already in use")
     full = [
         SYSTEMD_RUN,
         *MANAGER,
@@ -234,11 +258,17 @@ def _contained(argv: Sequence[str], timeout: int, unit: str) -> Result:
     else:
         end = time.monotonic() + window
     wait_until = end - METADATA_S - CLEANUP_S
-    if timed_out:
+    # The client's diagnostics do not prove whether the manager started a unit.
+    if not timed_out and proc.returncode != 0:
+        after = _unit_identity(unit, wait_until)
+        if after == "absent":
+            return Result(UNIT_NOT_STARTED, "", f"{SYSTEMD_RUN}: the unit did not start")
+        if after is None:
+            return Result(UNIT_NOT_EMPTY, "", f"{unit}: unit state unknown")
+    active = _systemctl("is-active", f"{unit}.service", deadline=wait_until)
+    status = active.stdout.strip() if active is not None else ""
+    if timed_out or status not in ("inactive", "failed"):
         _kill_unit(unit, wait_until)
-    elif proc.returncode != 0 and "Running as unit:" not in err:
-        # systemd-run never started it: there is no unit to wait for
-        return Result(UNIT_NOT_STARTED, "", f"{SYSTEMD_RUN}: the unit did not start")
     if client_stuck or not _await_empty(unit, wait_until):
         return Result(UNIT_NOT_EMPTY, "", f"{unit}: still running after being killed")
     now = time.monotonic()
