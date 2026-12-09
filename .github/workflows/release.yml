@@ -36,7 +36,7 @@ permissions:
 
 jobs:
   artifacts:
-    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/artifact-release.yml@9d6825dd4e0e4d524fca3733f416437bbd7851e1 # v1.31.0
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/artifact-release.yml@fec44540523f39f3432f216d4f409c447d663d36 # v1.42.0
     permissions:
       contents: write      # the GitHub release and its assets
       id-token: write      # keyless signing and build provenance
