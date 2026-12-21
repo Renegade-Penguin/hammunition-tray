@@ -6,7 +6,6 @@ import shutil
 import sys
 import tempfile
 import unittest
-from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -65,13 +64,15 @@ def release_inputs():
     return yaml.safe_load(RELEASE)["jobs"]["artifacts"]["with"]
 
 
-def _load_workflow_yaml(text):
+def _load_workflow_uses(text):
     import yaml
+
+    uses_entries = []
 
     class _StrictSafeLoader(yaml.SafeLoader):
         def construct_mapping(self, node, deep=False):
             self.flatten_mapping(node)
-            seen = set()
+            seen = {}
             for key_node, _ in node.value:
                 key = self.construct_object(key_node, deep=deep)
                 norm = key.lower() if isinstance(key, str) else key
@@ -82,21 +83,15 @@ def _load_workflow_yaml(text):
                         f"found duplicate key {key!r}",
                         key_node.start_mark,
                     )
-                seen.add(norm)
-            return super().construct_mapping(node, deep=deep)
+                seen[norm] = (key, key_node.start_mark.line)
+            mapping = super().construct_mapping(node, deep=deep)
+            if "uses" in seen:
+                orig_key, line_no = seen["uses"]
+                uses_entries.append((orig_key, mapping[orig_key], line_no))
+            return mapping
 
-    return yaml.load(text, Loader=_StrictSafeLoader)
-
-
-def _iter_uses(node):
-    if isinstance(node, dict):
-        for key, value in node.items():
-            if isinstance(key, str) and key.lower() == "uses":
-                yield key, value
-            yield from _iter_uses(value)
-    elif isinstance(node, list):
-        for item in node:
-            yield from _iter_uses(item)
+    doc = yaml.load(text, Loader=_StrictSafeLoader)
+    return doc, uses_entries
 
 
 class GystCallers(unittest.TestCase):
@@ -107,70 +102,55 @@ class GystCallers(unittest.TestCase):
     STRICT = re.compile(
         r"^uses: (" + re.escape(GYST) + r"[a-z-]+\.yml@([0-9a-f]{40})) # (v\d+\.\d+\.\d+)\Z"
     )
+    YAML_LINE_BREAK = re.compile(r"\r\n|[\r\n\u0085\u2028\u2029]")
 
     def extract_uses(self, name, text):
-        """Parse workflow YAML strictly (no duplicate keys) and collect every `uses` value."""
+        """Parse workflow YAML strictly (no duplicate keys) and return `(value, line_no)` entries."""
         import yaml
 
         problems = []
         try:
-            doc = _load_workflow_yaml(text)
+            doc, raw_entries = _load_workflow_uses(text)
         except (yaml.YAMLError, TypeError) as exc:
             return [], [f"{name}: invalid YAML ({exc})"]
         if not isinstance(doc, dict):
             return [], [f"{name}: expected top-level YAML mapping, got {type(doc).__name__}"]
-        values = []
-        for key, value in _iter_uses(doc):
+        entries = []
+        for key, value, line_no in raw_entries:
             if key != "uses":
                 problems.append(f"{name}: non-canonical uses key {key!r}")
             if not isinstance(value, str):
                 problems.append(f"{name}: non-string uses value {value!r}")
             else:
-                values.append(value)
-        return values, problems
+                entries.append((value, line_no))
+        return entries, problems
 
     def gyst_problems(self, name, text):
-        """Collect every GYST `uses:` entry from both parsed YAML and raw lines and validate strictly."""
-        problems = []
+        """Bind every YAML-parsed GYST `uses` entry to its exact source line and validate strictly."""
+        uses_entries, problems = self.extract_uses(name, text)
+        raw_lines = self.YAML_LINE_BREAK.split(text)
+        refs = []
         pins = []
-        strict_counts = Counter()
-        raw_refs = re.findall(
-            r"^\s*(?:-\s*)?(uses:[^\n]*ChiefGyk3D/git-your-ship-together[^\n]*)$",
-            text,
-            re.MULTILINE | re.IGNORECASE,
-        )
-        for ref in raw_refs:
-            m = self.STRICT.match(ref)
-            if not m:
-                problems.append(f"{name}: {ref!r}")
+        for val, line_no in uses_entries:
+            if "chiefgyk3d/git-your-ship-together" not in val.lower():
+                continue
+            refs.append(val)
+            if not (0 <= line_no < len(raw_lines)):
+                problems.append(f"{name}: GYST uses line out of range: {val!r}")
+                continue
+            line = re.sub(r"^ *(?:- +)?", "", raw_lines[line_no])
+            m = self.STRICT.match(line)
+            if not m or m.group(1) != val:
+                problems.append(f"{name}: line {line_no + 1}: {line!r} (parsed {val!r})")
             else:
-                strict_counts[m.group(1)] += 1
                 pins.append((name, m.group(2), m.group(3)))
-
-        uses_values, parse_problems = self.extract_uses(name, text)
-        problems.extend(parse_problems)
-        remaining = Counter(strict_counts)
-        yaml_gyst = []
-        for val in uses_values:
-            if "chiefgyk3d/git-your-ship-together" in val.lower():
-                yaml_gyst.append(val)
-                if remaining[val] > 0:
-                    remaining[val] -= 1
-                else:
-                    problems.append(
-                        f"{name}: GYST uses value is not strictly single-line pinned: {val!r}"
-                    )
-        if not parse_problems and any(remaining.values()):
-            problems.append(f"{name}: unmatched raw GYST uses line(s)")
-
-        refs = yaml_gyst if yaml_gyst else raw_refs
         return refs, pins, problems
 
     def other_action_problems(self, name, text):
         """Verify every non-GYST `uses:` entry in parsed YAML is pinned by a 40-char lowercase hex SHA."""
-        uses_values, problems = self.extract_uses(name, text)
+        uses_entries, problems = self.extract_uses(name, text)
         refs = []
-        for val in uses_values:
+        for val, _ in uses_entries:
             if "chiefgyk3d/git-your-ship-together" in val.lower():
                 continue
             if (
@@ -296,6 +276,36 @@ class GystCallers(unittest.TestCase):
         ):
             _, _, problems = self.gyst_problems("ml.yml", text)
             self.assertTrue(problems, label)
+
+    def test_decoy_run_block_cannot_satisfy_aliased_gyst_uses(self):
+        sample_sha = "82443f4b25cf573d140dcfd6e0128feebe10a41d"
+        decoy = (
+            f"x: &g {GYST}bash-ci.yml@{sample_sha}\n"
+            "jobs:\n"
+            "  a:\n"
+            "    uses: *g\n"
+            "  b:\n"
+            "    steps:\n"
+            "      - run: |\n"
+            f"          uses: {GYST}bash-ci.yml@{sample_sha} # v1.43.0\n"
+        )
+        refs, pins, problems = self.gyst_problems("decoy.yml", decoy)
+        self.assertEqual(len(refs), 1)
+        self.assertEqual(pins, [])
+        self.assertTrue(problems)
+
+        legit = (
+            "jobs:\n"
+            "  a:\n"
+            f"    uses: {GYST}bash-ci.yml@{sample_sha} # v1.43.0\n"
+            "  b:\n"
+            "    steps:\n"
+            "      - run: |\n"
+            "          echo 'example: uses: something'\n"
+        )
+        refs, pins, problems = self.gyst_problems("legit.yml", legit)
+        self.assertEqual(problems, [])
+        self.assertEqual(pins, [("legit.yml", sample_sha, "v1.43.0")])
 
     def test_mismatched_gyst_pins_across_workflows_are_rejected(self):
         sha_a = "82443f4b25cf573d140dcfd6e0128feebe10a41d"
