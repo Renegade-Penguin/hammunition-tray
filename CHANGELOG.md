@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Re-pin all `git-your-ship-together` (GYST) callers to v1.43.0 (adding `pull-requests: read` to `ci` and `shell` in `ci.yml` as required by v1.43.0) and update `tests/test_release.py` to enforce strict commit-SHA pinning and one shared pin across all workflows instead of hardcoding a single GYST version (#45).
+
 - Qt tray: the Modem group (#55), as in the Plasma applet: the state, a **Reset modem** item that runs `pkexec HELPER modem reset` (the one fixed command, no argument), and the outcome. The wording is shared with the applet and a parity test holds the two equal.
 
 - Contain the modem reset child (#56).
