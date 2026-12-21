@@ -6,6 +6,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -64,31 +65,132 @@ def release_inputs():
     return yaml.safe_load(RELEASE)["jobs"]["artifacts"]["with"]
 
 
+def _load_workflow_yaml(text):
+    import yaml
+
+    class _StrictSafeLoader(yaml.SafeLoader):
+        def construct_mapping(self, node, deep=False):
+            self.flatten_mapping(node)
+            seen = set()
+            for key_node, _ in node.value:
+                key = self.construct_object(key_node, deep=deep)
+                norm = key.lower() if isinstance(key, str) else key
+                if norm in seen:
+                    raise yaml.constructor.ConstructorError(
+                        "while constructing a mapping",
+                        node.start_mark,
+                        f"found duplicate key {key!r}",
+                        key_node.start_mark,
+                    )
+                seen.add(norm)
+            return super().construct_mapping(node, deep=deep)
+
+    return yaml.load(text, Loader=_StrictSafeLoader)
+
+
+def _iter_uses(node):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if isinstance(key, str) and key.lower() == "uses":
+                yield key, value
+            yield from _iter_uses(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _iter_uses(item)
+
+
 class GystCallers(unittest.TestCase):
     """CI, release, security and project-sync are GYST's reusable workflows,
     pinned by commit SHA with a matching # vX.Y.Z comment and kept on one
     shared pin across every workflow."""
 
     STRICT = re.compile(
-        r"^uses: " + re.escape(GYST) + r"[a-z-]+\.yml@([0-9a-f]{40}) # (v\d+\.\d+\.\d+)$"
+        r"^uses: (" + re.escape(GYST) + r"[a-z-]+\.yml@([0-9a-f]{40})) # (v\d+\.\d+\.\d+)\Z"
     )
 
+    def extract_uses(self, name, text):
+        """Parse workflow YAML strictly (no duplicate keys) and collect every `uses` value."""
+        import yaml
+
+        problems = []
+        try:
+            doc = _load_workflow_yaml(text)
+        except (yaml.YAMLError, TypeError) as exc:
+            return [], [f"{name}: invalid YAML ({exc})"]
+        if not isinstance(doc, dict):
+            return [], [f"{name}: expected top-level YAML mapping, got {type(doc).__name__}"]
+        values = []
+        for key, value in _iter_uses(doc):
+            if key != "uses":
+                problems.append(f"{name}: non-canonical uses key {key!r}")
+            if not isinstance(value, str):
+                problems.append(f"{name}: non-string uses value {value!r}")
+            else:
+                values.append(value)
+        return values, problems
+
     def gyst_problems(self, name, text):
-        """Collect every GYST `uses:` line loosely and validate each strictly."""
+        """Collect every GYST `uses:` entry from both parsed YAML and raw lines and validate strictly."""
         problems = []
         pins = []
-        refs = re.findall(
+        strict_counts = Counter()
+        raw_refs = re.findall(
             r"^\s*(?:-\s*)?(uses:[^\n]*ChiefGyk3D/git-your-ship-together[^\n]*)$",
             text,
             re.MULTILINE | re.IGNORECASE,
         )
-        for ref in refs:
+        for ref in raw_refs:
             m = self.STRICT.match(ref)
             if not m:
                 problems.append(f"{name}: {ref!r}")
             else:
-                pins.append((name, m.group(1), m.group(2)))
+                strict_counts[m.group(1)] += 1
+                pins.append((name, m.group(2), m.group(3)))
+
+        uses_values, parse_problems = self.extract_uses(name, text)
+        problems.extend(parse_problems)
+        remaining = Counter(strict_counts)
+        yaml_gyst = []
+        for val in uses_values:
+            if "chiefgyk3d/git-your-ship-together" in val.lower():
+                yaml_gyst.append(val)
+                if remaining[val] > 0:
+                    remaining[val] -= 1
+                else:
+                    problems.append(
+                        f"{name}: GYST uses value is not strictly single-line pinned: {val!r}"
+                    )
+        if not parse_problems and any(remaining.values()):
+            problems.append(f"{name}: unmatched raw GYST uses line(s)")
+
+        refs = yaml_gyst if yaml_gyst else raw_refs
         return refs, pins, problems
+
+    def other_action_problems(self, name, text):
+        """Verify every non-GYST `uses:` entry in parsed YAML is pinned by a 40-char lowercase hex SHA."""
+        uses_values, problems = self.extract_uses(name, text)
+        refs = []
+        for val in uses_values:
+            if "chiefgyk3d/git-your-ship-together" in val.lower():
+                continue
+            if (
+                val.startswith("./")
+                and "@" not in val
+                and ".." not in val.split("/")
+                and not any(ch.isspace() for ch in val)
+            ):
+                continue
+            refs.append(val)
+            action, sep, ref = val.rpartition("@")
+            if (
+                not sep
+                or not action
+                or val.count("@") != 1
+                or any(ch.isspace() for ch in val)
+                or not re.match(r"^[0-9a-f]{40}\Z", ref)
+            ):
+                problems.append(f"{name}: non-GYST action not pinned by 40-hex SHA: {val!r}")
+        return refs, problems
 
     def check_workflow_pins(self, workflows):
         """Require strict pinning on every GYST caller and one shared (sha, version) pin."""
@@ -158,6 +260,43 @@ class GystCallers(unittest.TestCase):
             self.assertEqual(pins, [], label)
             self.assertTrue(problems, label)
 
+    def test_multiline_yaml_gyst_uses_is_rejected(self):
+        sample_sha = "82443f4b25cf573d140dcfd6e0128feebe10a41d"
+        for label, text in (
+            (
+                "multiline floating ref",
+                "jobs:\n  build:\n    uses:\n      ChiefGyk3D/git-your-ship-together/.github/workflows/bash-ci.yml@main\n",
+            ),
+            (
+                "multiline lowercase floating ref",
+                "jobs:\n  build:\n    uses:\n      chiefgyk3d/git-your-ship-together/.github/workflows/bash-ci.yml@main\n",
+            ),
+            (
+                "multiline valid sha",
+                f"jobs:\n  build:\n    uses:\n      {GYST}bash-ci.yml@{sample_sha} # v1.43.0\n",
+            ),
+            (
+                "one valid single-line plus one multiline duplicate",
+                (
+                    f"jobs:\n  a:\n    uses: {GYST}bash-ci.yml@{sample_sha} # v1.43.0\n"
+                    f"  b:\n    uses:\n      {GYST}bash-ci.yml@{sample_sha} # v1.43.0\n"
+                ),
+            ),
+            (
+                "duplicate uses key in same job",
+                (
+                    f"jobs:\n  a:\n    uses: {GYST}bash-ci.yml@main\n"
+                    f"    uses: {GYST}bash-ci.yml@{sample_sha} # v1.43.0\n"
+                ),
+            ),
+            (
+                "non-string uses value",
+                "jobs:\n  a:\n    uses:\n      - ChiefGyk3D/git-your-ship-together/.github/workflows/bash-ci.yml@main\n",
+            ),
+        ):
+            _, _, problems = self.gyst_problems("ml.yml", text)
+            self.assertTrue(problems, label)
+
     def test_mismatched_gyst_pins_across_workflows_are_rejected(self):
         sha_a = "82443f4b25cf573d140dcfd6e0128feebe10a41d"
         sha_b = "9d6825dd4e0e4d524fca3733f416437bbd7851e1"
@@ -195,13 +334,70 @@ class GystCallers(unittest.TestCase):
             self.assertIn("mismatched GYST pins", problems[0], label)
 
     def test_every_other_action_is_pinned_by_a_40_hex_sha(self):
-        for text in ALL_WORKFLOWS.values():
-            for ref in re.findall(
-                r"uses:\s*(?!ChiefGyk3D/git-your-ship-together)\S+@(\S+)",
-                text,
-                re.IGNORECASE,
-            ):
-                self.assertRegex(ref, r"^[0-9a-f]{40}$")
+        all_refs = []
+        all_problems = []
+        for name, text in sorted(ALL_WORKFLOWS.items()):
+            refs, problems = self.other_action_problems(name, text)
+            all_refs.extend(refs)
+            all_problems.extend(problems)
+        self.assertEqual(all_problems, [])
+        self.assertTrue(all_refs)
+
+    def test_multiline_and_unpinned_other_actions_are_rejected(self):
+        valid_sha = "3d3c42e5aac5ba805825da76410c181273ba90b1"
+        good = (
+            "jobs:\n  qt:\n    steps:\n"
+            f"      - uses: actions/checkout@{valid_sha} # v7.0.1\n"
+            "      - uses: ./.github/actions/local\n"
+        )
+        refs, problems = self.other_action_problems("good.yml", good)
+        self.assertEqual(problems, [])
+        self.assertEqual(refs, [f"actions/checkout@{valid_sha}"])
+
+        for label, text in (
+            (
+                "multiline floating tag",
+                "jobs:\n  qt:\n    steps:\n      - uses:\n          actions/checkout@v4\n",
+            ),
+            (
+                "folded block scalar floating tag",
+                "jobs:\n  qt:\n    steps:\n      - uses: >-\n          actions/checkout@v4\n",
+            ),
+            (
+                "yaml alias floating tag",
+                "x: &a actions/checkout@v4\njobs:\n  qt:\n    steps:\n      - uses: *a\n",
+            ),
+            (
+                "single-line floating tag",
+                "jobs:\n  qt:\n    steps:\n      - uses: actions/checkout@v4\n",
+            ),
+            (
+                "missing ref",
+                "jobs:\n  qt:\n    steps:\n      - uses: actions/checkout\n",
+            ),
+            (
+                "multiple @ separators",
+                f"jobs:\n  qt:\n    steps:\n      - uses: actions/checkout@v4@{valid_sha}\n",
+            ),
+            (
+                "uppercase sha",
+                f"jobs:\n  qt:\n    steps:\n      - uses: actions/checkout@{valid_sha.upper()}\n",
+            ),
+            (
+                "non-string uses value",
+                "jobs:\n  qt:\n    steps:\n      - uses:\n          - actions/checkout@v4\n",
+            ),
+            (
+                "duplicate uses key",
+                (
+                    "jobs:\n  qt:\n    steps:\n"
+                    "      - uses: actions/checkout@v4\n"
+                    f"        uses: actions/checkout@{valid_sha}\n"
+                ),
+            ),
+        ):
+            _, problems = self.other_action_problems("bad.yml", text)
+            self.assertTrue(problems, label)
 
     def test_ci_calls_python_and_bash_ci_and_security_calls_security(self):
         self.assertIn(GYST + "python-ci.yml@", CI)
