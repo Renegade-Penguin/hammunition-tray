@@ -157,6 +157,35 @@ def test_the_bus_reader_skips_interfaces_and_lowercases(tmp_path: Path) -> None:
     assert read_usb_bus(tmp_path / "nope") == []
 
 
+def test_the_bus_reader_keeps_identical_serial_less_devices_at_different_ports(tmp_path: Path) -> None:
+    for port in ("1-4", "1-5"):
+        node = tmp_path / port
+        node.mkdir()
+        (node / "idVendor").write_text("1546\n")
+        (node / "idProduct").write_text("01a8\n")
+    found = read_usb_bus(tmp_path)
+    assert [(d.vendor, d.product, d.serial, Path(d.sysfs_path).name) for d in found] == [
+        ("1546", "01a8", None, "1-4"),
+        ("1546", "01a8", None, "1-5"),
+    ]
+
+
+def test_the_bus_reader_deduplicates_matching_non_empty_serials(tmp_path: Path) -> None:
+    for port in ("1-4", "1-5"):
+        node = tmp_path / port
+        node.mkdir()
+        (node / "idVendor").write_text("1546\n")
+        (node / "idProduct").write_text("01a8\n")
+        (node / "serial").write_text("SER-001\n")
+    (found,) = read_usb_bus(tmp_path)
+    assert (found.vendor, found.product, found.serial, Path(found.sysfs_path).name) == (
+        "1546",
+        "01a8",
+        "SER-001",
+        "1-4",
+    )
+
+
 # --- state --with-source -------------------------------------------------------
 
 

@@ -392,20 +392,20 @@ class Menu(unittest.TestCase):
 
     def test_a_switch_per_attached_device(self):
         [e] = [e for e in logic.menu_model(polled(dev())) if e.kind == "toggle"]
-        self.assertEqual(e.text, "u-blox GNSS receiver (1-4) — awake")
+        self.assertEqual(e.text, "u-blox GNSS receiver (1-4) - awake")
         self.assertTrue(e.checked)
         self.assertEqual(e.verb, "park")
         self.assertTrue(e.enabled)
 
     def test_parked(self):
         [e] = [e for e in logic.menu_model(polled(dev(parked=True))) if e.kind == "toggle"]
-        self.assertEqual(e.text, "u-blox GNSS receiver (1-4) — parked")
+        self.assertEqual(e.text, "u-blox GNSS receiver (1-4) - parked")
         self.assertFalse(e.checked)
         self.assertEqual(e.verb, "wake")
 
     def test_kept_off(self):
         [e] = [e for e in logic.menu_model(polled(dev(parked=True, kept=True))) if e.kind == "toggle"]
-        self.assertEqual(e.text, "u-blox GNSS receiver (1-4) — kept off")
+        self.assertEqual(e.text, "u-blox GNSS receiver (1-4) - kept off")
         self.assertEqual(e.verb, "wake")
 
     def test_kept_but_awake_still_says_kept_off(self):
@@ -413,7 +413,7 @@ class Menu(unittest.TestCase):
         # shows `parked`. A device re-authorised outside the helper is awake
         # with its keep rule still in place, and the operator must see both.
         [e] = [e for e in logic.menu_model(polled(dev(parked=False, kept=True))) if e.kind == "toggle"]
-        self.assertEqual(e.text, "u-blox GNSS receiver (1-4) — kept off")
+        self.assertEqual(e.text, "u-blox GNSS receiver (1-4) - kept off")
         self.assertTrue(e.checked)
         self.assertEqual(e.verb, "park")
 
@@ -422,9 +422,14 @@ class Menu(unittest.TestCase):
         entries = logic.menu_model(state)
         self.assertFalse(any(e.kind == "toggle" for e in entries))
         [e] = [e for e in entries if e.kind == "forget"]
-        self.assertEqual(e.text, "Forget gnss-ublox (1-4) — kept off, not attached")
+        self.assertEqual(e.text, "Forget gnss-ublox (1-4) - kept off, not attached")
         self.assertEqual(e.verb, "wake")
         self.assertIsNone(e.checked)
+
+    def test_no_em_dash_in_menu_entries(self):
+        state = polled(dev(), dev(address="2-1", parked=None, kept=True, attached=False))
+        for entry in logic.menu_model(state):
+            self.assertNotIn("\u2014", entry.text)
 
     def test_everything_is_disabled_while_acting(self):
         state = logic.begin_action(polled(dev(), dev(address="2-1", parked=None, kept=True, attached=False)))
