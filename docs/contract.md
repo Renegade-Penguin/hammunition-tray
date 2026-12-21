@@ -337,12 +337,14 @@ root it exits 2. Resolves the catalogued `gps-receiver` from the USB bus:
 - Never reads TCP 2947.
 - Validates `/run/gpsd.sock` via `lstat` (must exist, not be a symlink, be a
   Unix socket, and as root be root-owned and not group/other-writable inside a
-  root-owned non-group/other-writable parent directory).
+  root-owned non-group/other-writable parent directory), resolves absolute
+  `gpsdctl`, discovers tty devices strictly under the receiver's sysfs node,
+  and validates `/dev/<tty>` via `lstat` (non-symlink character device) before
+  mutating any power state.
 - If `method == "usb_deauthorize"` and `<sysfs_path>/power/control` exists,
-  writes `"on"` via `power.guard` and verifies read-back.
-- Discovers tty devices strictly under the receiver's sysfs node, validates
-  `/dev/<tty>` via `lstat` (non-symlink character device), and runs
-  `/usr/sbin/gpsdctl remove /dev/<tty>` (best-effort) followed by
+  writes `"on"` via `power.guard` and verifies read-back only after all
+  read-only prerequisites succeed.
+- Runs `/usr/sbin/gpsdctl remove /dev/<tty>` (best-effort) followed by
   `/usr/sbin/gpsdctl add /dev/<tty>` with a minimal allow-list environment
   pinning `PATH` and `GPSD_SOCKET` to the validated socket path. Problems exit
   1 with `unverified:` lines.

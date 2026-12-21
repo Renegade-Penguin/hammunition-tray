@@ -463,8 +463,10 @@ def _query_gpsd(
                 if seen_poll or (seen_tpv and seen_sky):
                     break
         except OSError:
-            if not lines:
-                return _GpsdSnapshot(True, False, True, (), 0, None, None)
+            # TimeoutError during recv is handled by breaking cleanly above;
+            # any other transport error (e.g. ConnectionResetError) fails
+            # closed rather than reporting partial telemetry.
+            return _GpsdSnapshot(True, False, True, (), 0, None, None)
 
     if buf and not truncated and len(lines) < max_lines:
         lines.append(bytes(buf))
@@ -821,21 +823,35 @@ def recover_gps(
     if sock_problem is not None:
         return [sock_problem]
 
-    if target.method == "usb_deauthorize":
-        pm_problem = _write_power_control_on(target.sysfs_path)
-        if pm_problem is not None:
-            return [pm_problem]
+    gpsdctl_bin = _gpsdctl_path() if gpsdctl is None else gpsdctl
+    if not gpsdctl_bin:
+        return ["gpsdctl is not installed (/usr/sbin/gpsdctl or /sbin/gpsdctl)"]
 
     lookup = _find_ttys if find_ttys is None else find_ttys
     ttys = lookup(target.sysfs_path)
     if not ttys:
         return [f"no tty device found under {target.sysfs_path}"]
 
-    gpsdctl_bin = _gpsdctl_path() if gpsdctl is None else gpsdctl
-    if not gpsdctl_bin:
-        return ["gpsdctl is not installed (/usr/sbin/gpsdctl or /sbin/gpsdctl)"]
-
     dev_root = DEV_DIR if dev_dir is None else dev_dir
+    valid_dev_paths: list[str] = []
+    problems: list[str] = []
+    for tty_name in ttys:
+        dev_path, dev_problem = _check_dev_tty(dev_root, tty_name, is_tty_node=is_tty_node)
+        if dev_problem is not None or dev_path is None:
+            problems.append(dev_problem or f"invalid tty {tty_name!r}")
+            continue
+        valid_dev_paths.append(dev_path)
+
+    # Fail closed before mutating power/control if no usable /dev/<tty> exists.
+    if not valid_dev_paths:
+        return problems
+
+    if target.method == "usb_deauthorize":
+        pm_problem = _write_power_control_on(target.sysfs_path)
+        if pm_problem is not None:
+            problems.append(pm_problem)
+            return problems
+
     # Pin a minimal allow-list environment including GPSD_SOCKET so an
     # inherited GPSD_SOCKET cannot redirect gpsdctl away from the checked path.
     gpsdctl_env = {
@@ -844,12 +860,7 @@ def recover_gps(
         "LANG": "C",
         "GPSD_SOCKET": str(sock_path),
     }
-    problems: list[str] = []
-    for tty_name in ttys:
-        dev_path, dev_problem = _check_dev_tty(dev_root, tty_name, is_tty_node=is_tty_node)
-        if dev_problem is not None or dev_path is None:
-            problems.append(dev_problem or f"invalid tty {tty_name!r}")
-            continue
+    for dev_path in valid_dev_paths:
         # Best-effort remove before add so stale gpsd state is cleared cleanly.
         run.run((gpsdctl_bin, "remove", dev_path), env=gpsdctl_env)
         added = run.run((gpsdctl_bin, "add", dev_path), env=gpsdctl_env)

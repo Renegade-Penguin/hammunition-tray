@@ -696,29 +696,146 @@ def test_recover_gps_refuses_symlink_power_dir_and_control_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     node = tmp_path / "1-6"
-    node.mkdir()
+    (node / "1-6:1.0" / "tty" / "ttyACM0").mkdir(parents=True)
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "control").write_text("auto\n")
     (node / "power").symlink_to(outside)
     monkeypatch.setattr(power, "ALLOWED_ROOTS", (*power.ALLOWED_ROOTS, str(tmp_path)))
 
+    dev_dir = tmp_path / "dev"
+    dev_dir.mkdir()
+    (dev_dir / "ttyACM0").write_text("")
+
     sock_path = tmp_path / "gpsd.sock"
     sock = _unix_sock(sock_path)
     try:
-        probs = gps.recover_gps(_parkable(sysfs_path=str(node)), gpsd_socket=sock_path)
+        probs = gps.recover_gps(
+            _parkable(sysfs_path=str(node)),
+            gpsd_socket=sock_path,
+            dev_dir=dev_dir,
+            gpsdctl="/usr/sbin/gpsdctl",
+            is_tty_node=stat.S_ISREG,
+        )
         assert len(probs) == 1 and "unsafe power directory" in probs[0]
         assert (outside / "control").read_text().strip() == "auto"
 
         # Real power dir, symlinked control leaf -> refused via O_NOFOLLOW.
         node2 = tmp_path / "1-7"
+        (node2 / "1-7:1.0" / "tty" / "ttyACM0").mkdir(parents=True)
         (node2 / "power").mkdir(parents=True)
         (node2 / "power" / "control").symlink_to(outside / "control")
-        probs2 = gps.recover_gps(_parkable(sysfs_path=str(node2)), gpsd_socket=sock_path)
+        probs2 = gps.recover_gps(
+            _parkable(sysfs_path=str(node2)),
+            gpsd_socket=sock_path,
+            dev_dir=dev_dir,
+            gpsdctl="/usr/sbin/gpsdctl",
+            is_tty_node=stat.S_ISREG,
+        )
         assert len(probs2) == 1 and "could not write 'on'" in probs2[0]
         assert (outside / "control").read_text().strip() == "auto"
     finally:
         sock.close()
+
+
+def test_recover_gps_does_not_mutate_power_control_when_prerequisites_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(power, "ALLOWED_ROOTS", (*power.ALLOWED_ROOTS, str(tmp_path)))
+    sock_path = tmp_path / "gpsd.sock"
+    sock = _unix_sock(sock_path)
+    dev_dir = tmp_path / "dev"
+    dev_dir.mkdir()
+    try:
+        # Case 1: gpsdctl missing -> power/control must remain "auto".
+        node1 = _make_usb_node(tmp_path, "1-8", tty="ttyACM0", pm="auto")
+        (dev_dir / "ttyACM0").write_text("")
+        monkeypatch.setattr(gps, "GPSDCTL_PATHS", ())
+        probs1 = gps.recover_gps(
+            _parkable(sysfs_path=str(node1)),
+            gpsd_socket=sock_path,
+            dev_dir=dev_dir,
+            is_tty_node=stat.S_ISREG,
+        )
+        assert len(probs1) == 1 and "gpsdctl is not installed" in probs1[0]
+        assert (node1 / "power" / "control").read_text().strip() == "auto"
+
+        # Case 2: no tty in sysfs -> power/control must remain "auto".
+        node2 = _make_usb_node(tmp_path, "1-9", tty=None, pm="auto")
+        probs2 = gps.recover_gps(
+            _parkable(sysfs_path=str(node2)),
+            gpsd_socket=sock_path,
+            dev_dir=dev_dir,
+            gpsdctl="/usr/sbin/gpsdctl",
+            is_tty_node=stat.S_ISREG,
+        )
+        assert len(probs2) == 1 and "no tty device found" in probs2[0]
+        assert (node2 / "power" / "control").read_text().strip() == "auto"
+
+        # Case 3: tty exists in sysfs but /dev/<tty> is absent/unusable -> power/control stays "auto".
+        node3 = _make_usb_node(tmp_path, "1-10", tty="ttyUSB9", pm="auto")
+        probs3 = gps.recover_gps(
+            _parkable(sysfs_path=str(node3)),
+            gpsd_socket=sock_path,
+            dev_dir=dev_dir,
+            gpsdctl="/usr/sbin/gpsdctl",
+            is_tty_node=stat.S_ISREG,
+        )
+        assert len(probs3) == 1 and "does not exist" in probs3[0]
+        assert (node3 / "power" / "control").read_text().strip() == "auto"
+    finally:
+        sock.close()
+
+
+def test_read_gps_fails_closed_on_connection_reset_after_valid_tpv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    valid_tpv = (
+        json.dumps(
+            {
+                "class": "TPV",
+                "mode": 3,
+                "time": "2026-12-21T20:00:08Z",
+                "lat": _SYNTH_LAT,
+                "lon": _SYNTH_LON,
+            }
+        ).encode()
+        + b"\n"
+    )
+
+    class _ResetAfterTpvSocket:
+        def __init__(self) -> None:
+            self._reads = 0
+
+        def __enter__(self) -> _ResetAfterTpvSocket:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def settimeout(self, timeout: float) -> None:
+            return None
+
+        def sendall(self, data: bytes) -> None:
+            return None
+
+        def recv(self, size: int) -> bytes:
+            self._reads += 1
+            if self._reads == 1:
+                return valid_tpv
+            raise ConnectionResetError("connection reset by peer")
+
+    monkeypatch.setattr(socket, "create_connection", lambda *a, **k: _ResetAfterTpvSocket())
+    sock_path = tmp_path / "gpsd.sock"
+    sock = _unix_sock(sock_path)
+    try:
+        doc = gps.read_gps([_parkable()], gpsd_socket=sock_path)
+    finally:
+        sock.close()
+
+    assert doc["status"] == "error"
+    assert doc["fix_mode"] == "none"
+    assert doc["grid4"] is None and doc["grid6"] is None
 
 
 def test_recover_gps_refuses_out_of_root_sysfs_path(tmp_path: Path) -> None:
