@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Fix tray, USB bus, and installer bugs (#69): keep identical serial-less USB devices at distinct sysfs paths addressable in `read_usb_bus()`, render only one Network Repair confirmation prompt at a time in the Plasma popup, track `modemResetting`/`modem_resetting` separately from `acting`, report missing polkit authentication agents on Plasma modem resets, refresh Plasma state on popup open with a reactive `nowEpoch` for midnight expiry rollovers, disclose and atomically install the modem wrapper in `install.sh` (honoring `--force-helper`) and preview it in `uninstall.sh`, and replace em dashes in Qt tray menu strings.
+
 - Qt tray: the Modem group (#55), as in the Plasma applet: the state, a **Reset modem** item that runs `pkexec HELPER modem reset` (the one fixed command, no argument), and the outcome. The wording is shared with the applet and a parity test holds the two equal.
 
 - Contain the modem reset child (#56).

@@ -74,12 +74,12 @@ PlasmaExtras.Representation {
                     Layout.fillWidth: true
                     visible: root.repairActive
                     wrapMode: Text.WordWrap
-                    text: root.effectiveUplink === null ? "" : Controls.repairTooltip(root.effectiveUplink, Date.now() / 1000, root.tr)
+                    text: root.effectiveUplink === null ? "" : Controls.repairTooltip(root.effectiveUplink, root.nowEpoch, root.tr)
                 }
 
                 ColumnLayout {
                     Layout.fillWidth: true
-                    visible: root.uplinkConfirming !== ""
+                    visible: root.uplinkConfirming !== "" && root.uplinkConfirmSource === "top"
                     spacing: Kirigami.Units.smallSpacing
 
                     PlasmaComponents.Label {
@@ -439,7 +439,7 @@ PlasmaExtras.Representation {
                 }
 
                 PlasmaComponents.Button {
-                    text: root.acting ? Controls.modemStrings(root.tr).modem_resetting : Controls.modemStrings(root.tr).modem_reset
+                    text: root.modemResetting ? Controls.modemStrings(root.tr).modem_resetting : Controls.modemStrings(root.tr).modem_reset
                     enabled: Controls.modemResetEnabled(root.modemRow, root.acting)
                     onClicked: root.resetModem()
                 }
@@ -500,7 +500,7 @@ PlasmaExtras.Representation {
                 Layout.fillWidth: true
                 visible: !root.helperMissing && !root.uplinkUnsupported && root.effectiveUplink !== null
                 wrapMode: Text.WordWrap
-                text: root.effectiveUplink === null ? "" : Controls.uplinkIndicator(root.effectiveUplink, Date.now() / 1000, root.tr)
+                text: root.effectiveUplink === null ? "" : Controls.uplinkIndicator(root.effectiveUplink, root.nowEpoch, root.tr)
             }
 
             Repeater {
@@ -544,7 +544,7 @@ PlasmaExtras.Representation {
 
             ColumnLayout {
                 Layout.fillWidth: true
-                visible: !root.helperMissing && root.uplinkConfirming !== ""
+                visible: !root.helperMissing && root.uplinkConfirming !== "" && root.uplinkConfirmSource === "uplink"
                 spacing: Kirigami.Units.smallSpacing
 
                 PlasmaComponents.Label {

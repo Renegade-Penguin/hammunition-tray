@@ -79,8 +79,16 @@ remove_helper() {
         return 0
     fi
 
+    local has_modem_wrapper=0
+    if [[ -e "${root}${wrapper}-modem" ]] && grep -qxF "${mark}" "${root}${wrapper}-modem"; then
+        has_modem_wrapper=1
+    fi
+
     echo "Removing, as root:"
     echo "  ${root}${wrapper}"
+    if [[ ${has_modem_wrapper} -eq 1 ]]; then
+        echo "  ${root}${wrapper}-modem"
+    fi
     echo "  ${root}${policy}"
     echo "  ${root}${libdir}/"
     if [[ ${assume_yes} -eq 0 ]]; then
@@ -92,7 +100,7 @@ remove_helper() {
         [[ ${answer} == [yY]* ]] || { echo "Helper kept."; return 0; }
     fi
 
-    if [[ -e "${root}${wrapper}-modem" ]] && grep -qxF "${mark}" "${root}${wrapper}-modem"; then
+    if [[ ${has_modem_wrapper} -eq 1 ]]; then
         "${as_root[@]}" rm -f -- "${root}${wrapper}-modem"
     fi
     "${as_root[@]}" rm -f -- "${root}${wrapper}" "${root}${policy}"

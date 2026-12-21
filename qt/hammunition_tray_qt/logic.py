@@ -129,6 +129,7 @@ class TrayState:
     modem_error: str = ""
     modem_message: str = ""
     modem_message_is_error: bool = False
+    modem_resetting: bool = False
     # What the operator just asked for and no poll has confirmed: shown at
     # once, replaced by the next poll, dropped if the verb fails.
     # (key, value) pairs; see controls.service_pending.
@@ -347,6 +348,7 @@ def begin_modem_reset(state: TrayState) -> TrayState:
     return replace(
         state,
         acting=True,
+        modem_resetting=True,
         last_error="",
         action_error="",
         modem_message="",
@@ -358,7 +360,7 @@ def apply_modem_reset(state: TrayState, result: ProcResult, desktop: str = "") -
     """``pkexec HELPER modem reset`` finished. The outcome line is read by the
     shared rules (controls.modem_reset_message); a pkexec that did not start,
     crashed, or found no authentication agent is said like any other action."""
-    state = replace(state, acting=False)
+    state = replace(state, acting=False, modem_resetting=False)
     if not result.started:
         return replace(state, action_error="Could not run pkexec; is it installed?")
     if result.crashed:
@@ -552,7 +554,7 @@ def _device_entry(d: Device, acting: bool) -> MenuEntry:
         # drops it off the list.
         return MenuEntry(
             kind="forget",
-            text=f"Forget {where} — kept off, not attached",
+            text=f"Forget {where} - kept off, not attached",
             enabled=not acting,
             verb="wake",
             device=d,
@@ -564,7 +566,7 @@ def _device_entry(d: Device, acting: bool) -> MenuEntry:
     status = "kept off" if d.kept else ("parked" if d.parked else "awake")
     return MenuEntry(
         kind="toggle",
-        text=f"{where} — {status}",
+        text=f"{where} - {status}",
         enabled=not acting,
         # Checked means awake, like the applet's switch, and it is always
         # the state the helper reported: a dismissed prompt moves nothing.
@@ -625,7 +627,7 @@ def _services_entries(state: TrayState) -> list[MenuEntry]:
             entries.append(
                 MenuEntry(
                     kind="service-run",
-                    text=f"{controls.service_label(row)} — {detail}" if detail else controls.service_label(row),
+                    text=f"{controls.service_label(row)} - {detail}" if detail else controls.service_label(row),
                     enabled=controls.run_enabled(row, state.acting),
                     checked=controls.run_checked(row),
                     verb=controls.run_verb(row),
@@ -700,7 +702,7 @@ def _modem_entries(state: TrayState) -> list[MenuEntry]:
             _group_line(controls.modem_label(row)),
             MenuEntry(
                 "modem-reset",
-                words["modem_resetting"] if state.acting else words["modem_reset"],
+                words["modem_resetting"] if state.modem_resetting else words["modem_reset"],
                 enabled=controls.modem_reset_enabled(row, state.acting),
             ),
         ]
@@ -729,7 +731,7 @@ def _radios_entries(state: TrayState) -> list[MenuEntry]:
             entries.append(
                 MenuEntry(
                     kind="radio",
-                    text=f"{label} — {detail}" if detail else label,
+                    text=f"{label} - {detail}" if detail else label,
                     enabled=controls.radio_enabled(row, state.acting),
                     checked=row.enabled,
                     verb=controls.radio_verb(row),

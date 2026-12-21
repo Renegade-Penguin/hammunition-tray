@@ -64,7 +64,11 @@ def root(tmp_path: Path) -> Path:
 def test_install_places_the_files_with_their_modes(root: Path) -> None:
     done = _script("install.sh", root, "--helper-only", "--yes")
     assert done.returncode == 0, done.stderr
+    assert f"{root}/{WRAPPER}-modem" in done.stdout
     assert _mode(root / WRAPPER) == 0o755
+    assert _mode(root / f"{WRAPPER}-modem") == 0o755
+    assert not (root / f"{WRAPPER}.new").exists()
+    assert not (root / f"{WRAPPER}-modem.new").exists()
     assert _mode(root / LIB / "hammunition-devctl") == 0o755
     assert _mode(root / POLICY) == 0o644
     package = sorted(p.name for p in (root / LIB / "hammunition_devctl").iterdir())
@@ -128,6 +132,28 @@ def test_force_replaces_a_foreign_wrapper(root: Path) -> None:
     assert MARK in foreign.read_text()
 
 
+def test_foreign_modem_wrapper_is_refused_without_force_and_replaced_with_force(root: Path) -> None:
+    foreign_modem = root / f"{WRAPPER}-modem"
+    foreign_modem.parent.mkdir(parents=True)
+    foreign_modem.write_text("#!/bin/sh\n# written by something else\n")
+    refused = _script("install.sh", root, "--helper-only", "--yes")
+    assert refused.returncode == 2
+    assert "belongs to another installer" in refused.stderr
+    assert "--force-helper" in refused.stderr
+    assert MARK not in foreign_modem.read_text()
+
+    forced = _script("install.sh", root, "--helper-only", "--yes", "--force-helper")
+    assert forced.returncode == 0, forced.stderr
+    assert MARK in foreign_modem.read_text()
+
+
+def test_install_discloses_modem_wrapper_before_prompting(root: Path) -> None:
+    done = _script("install.sh", root, "--helper-only")
+    assert done.returncode == 0
+    assert f"{root}/{WRAPPER}-modem" in done.stdout
+    assert "NOT installed" in done.stderr
+
+
 def test_installing_twice_is_the_same_tree(root: Path) -> None:
     def tree() -> dict[str, bytes]:
         return {str(p): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
@@ -144,10 +170,22 @@ def test_uninstall_removes_ours_and_nothing_else(root: Path) -> None:
     other.write_text("<policyconfig/>")
     done = _script("uninstall.sh", root, "--helper-only", "--yes")
     assert done.returncode == 0, done.stderr
+    assert f"{root}/{WRAPPER}-modem" in done.stdout
     assert not (root / WRAPPER).exists()
+    assert not (root / f"{WRAPPER}-modem").exists()
     assert not (root / POLICY).exists()
     assert not (root / LIB).exists()
     assert other.exists()
+
+
+def test_uninstall_skips_preview_and_removal_of_foreign_modem_wrapper(root: Path) -> None:
+    _script("install.sh", root, "--helper-only", "--yes")
+    foreign_modem = root / f"{WRAPPER}-modem"
+    foreign_modem.write_text("#!/bin/sh\n# written by something else\n")
+    done = _script("uninstall.sh", root, "--helper-only", "--yes")
+    assert done.returncode == 0, done.stderr
+    assert f"{root}/{WRAPPER}-modem" not in done.stdout
+    assert foreign_modem.exists()
 
 
 def test_uninstall_leaves_a_foreign_wrapper_and_its_policy(root: Path) -> None:
