@@ -23,7 +23,7 @@ from PyQt6.QtCore import QLockFile, QObject, QProcess, QStandardPaths, QTimer
 from PyQt6.QtGui import QAction, QCursor, QIcon
 from PyQt6.QtWidgets import QApplication, QMenu, QMessageBox, QStyle, QSystemTrayIcon
 
-from . import controls, logic
+from . import controls, logic, timelogic
 from .logic import MenuEntry, ProcResult, TrayState
 
 # A poll that has not answered in this long is killed and reported as a
@@ -290,16 +290,21 @@ class Tray(QObject):
         self._render(force=True)
         self.refresh()
 
-    def _ask_confirm(self, text: str) -> bool:
+    def _ask_confirm(self, text: str, yes_label: str = controls.UPLINK_CONFIRM_YES) -> bool:
         """The default confirmation: a question box whose default and escape
-        button is Cancel, so a stray Enter never turns mobile data on."""
+        button is Cancel, so a stray Enter never confirms a disruptive change."""
         box = QMessageBox(QMessageBox.Icon.Question, logic.TITLE, text)
-        yes = box.addButton(controls.UPLINK_CONFIRM_YES, QMessageBox.ButtonRole.AcceptRole)
+        yes = box.addButton(yes_label, QMessageBox.ButtonRole.AcceptRole)
         no = box.addButton(controls.UPLINK_CONFIRM_NO, QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(no)
         box.setEscapeButton(no)
         box.exec()
         return box.clickedButton() is yes
+
+    def _confirm(self, text: str, yes_label: str) -> bool:
+        if self.confirm == self._ask_confirm:
+            return self._ask_confirm(text, yes_label=yes_label)
+        return self.confirm(text)
 
     def act_uplink(self, entry: MenuEntry) -> None:
         if entry.kind == "uplink-duration":
@@ -315,8 +320,9 @@ class Tray(QObject):
             # Network Repair item is a toggle: checked means a click turns it off.)
             self._render(force=True)
             return
-        if controls.uplink_needs_confirm(entry.verb) and not self.confirm(
-            controls.uplink_confirm_text(entry.duration)
+        if controls.uplink_needs_confirm(entry.verb) and not self._confirm(
+            controls.uplink_confirm_text(entry.duration),
+            controls.UPLINK_CONFIRM_YES,
         ):
             self._render(force=True)
             return
@@ -364,6 +370,17 @@ class Tray(QObject):
                 return
         except ValueError as exc:
             self.state = replace(self.state, action_error=str(exc))
+            self._render(force=True)
+            return
+        if (
+            entry.device is not None
+            and entry.verb == "park"
+            and timelogic.gps_park_needs_confirm(entry.device.name, self.state.time_state)
+            and not self._confirm(
+                timelogic.gps_park_confirm_text(self.state.time_state),
+                timelogic.GPS_PARK_CONFIRM_YES,
+            )
+        ):
             self._render(force=True)
             return
         self.state = logic.begin_action(self.state)

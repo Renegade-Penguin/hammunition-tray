@@ -34,7 +34,7 @@ def _hermetic_helper(
     A test that wants a command or a file installs its own.
     """
     try:
-        from hammunition_devctl import datafiles, linger, run
+        from hammunition_devctl import datafiles, linger, power, run
     except ImportError:  # pragma: no cover - the unittest-only jobs have no yaml
         yield
         return
@@ -45,6 +45,7 @@ def _hermetic_helper(
     run.set_runner(refuse)
     monkeypatch.setattr(datafiles, "DEVICES_FILE", tmp_path / "absent-devices.yaml")
     monkeypatch.setattr(datafiles, "SERVICES_FILE", tmp_path / "absent-services.yaml")
+    monkeypatch.setattr(power, "GPSD_SOCKET", tmp_path / "absent-gpsd.sock")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "absent-config"))
     # What a laptop that really has the helper installed, or a suite run under
     # sudo, would otherwise leak into the tests.

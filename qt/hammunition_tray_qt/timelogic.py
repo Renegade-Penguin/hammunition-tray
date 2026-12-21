@@ -52,6 +52,16 @@ DHCP = (
 NO_RTC = "No hardware clock: the time is lost at power-off with no network or GPS"
 READ_ERROR = "Could not read the time state"
 PARSE_ERROR = "Could not parse the time state"
+GPS_PARK_CONFIRM_YES = "Park anyway"
+GPS_PARK_CONFIRM_NO = "Cancel"
+GPS_PARK_CONFIRM_GPS_ONLY = (
+    "Time mode is GPS only. Parking the GPS receiver will stop clock updates "
+    "and put the clock into holdover. Park anyway?"
+)
+GPS_PARK_CONFIRM_FOLLOWING = (
+    "The clock is currently following the GPS receiver. Parking it will drop "
+    "the GPS time source and fall back to network time or holdover. Park anyway?"
+)
 
 
 class TimeStateError(ValueError):
@@ -256,3 +266,19 @@ def notes(t: TimeState | None) -> list[str]:
 
 def rtc_note(t: TimeState | None) -> str:
     return NO_RTC if t is not None and not t.rtc else ""
+
+
+def gps_park_needs_confirm(device_name: str, time_state: TimeState | None) -> bool:
+    """Parking the GPS receiver while ntpsec relies on it asks first."""
+    if device_name != "gps-receiver" or time_state is None:
+        return False
+    if time_state.daemon != "ntpsec":
+        return False
+    return time_state.mode == "gps-only" or time_state.following == "gps"
+
+
+def gps_park_confirm_text(time_state: TimeState | None) -> str:
+    """Confirmation text before parking a GPS receiver that feeds the clock."""
+    if time_state is not None and time_state.mode == "gps-only":
+        return GPS_PARK_CONFIRM_GPS_ONLY
+    return GPS_PARK_CONFIRM_FOLLOWING

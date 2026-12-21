@@ -55,6 +55,10 @@ out.reading = L.headline(null, false, tr);
 out.nullNotes = L.notes(null, tr);
 out.nullGreyed = L.greyed(null);
 out.nullRtc = L.rtcNote(null, tr);
+out.nullGpsPark = L.gpsParkNeedsConfirm("gps-receiver", null);
+out.nullGpsParkObj = L.gpsParkNeedsConfirm({ name: "gps-receiver" }, null);
+out.nullGpsParkText = L.gpsParkConfirmText(null, tr);
+out.gpsParkButtons = L.gpsParkConfirmButtons(tr);
 for (const [name, row] of Object.entries(input.states)) {
   const t = L.parseTimeState(JSON.stringify(row));
   out.states[name] = {
@@ -65,6 +69,10 @@ for (const [name, row] of Object.entries(input.states)) {
     canChoose: L.canChoose(t, false),
     canChooseUnsupported: L.canChoose(t, true),
     rtc: L.rtcNote(t, tr),
+    gpsParkStr: L.gpsParkNeedsConfirm("gps-receiver", t),
+    gpsParkObj: L.gpsParkNeedsConfirm({ name: "gps-receiver" }, t),
+    gpsParkOther: L.gpsParkNeedsConfirm({ name: "gnss-ublox" }, t),
+    gpsParkText: L.gpsParkConfirmText(t, tr),
   };
 }
 for (const [name, [code, stdout, stderr]] of Object.entries(input.polls)) {
@@ -127,6 +135,13 @@ class Parity(unittest.TestCase):
         self.assertEqual(self.js["nullNotes"], timelogic.notes(None))
         self.assertEqual(self.js["nullGreyed"], timelogic.greyed(None))
         self.assertEqual(self.js["nullRtc"], timelogic.rtc_note(None))
+        self.assertEqual(self.js["nullGpsPark"], timelogic.gps_park_needs_confirm("gps-receiver", None))
+        self.assertEqual(self.js["nullGpsParkObj"], timelogic.gps_park_needs_confirm("gps-receiver", None))
+        self.assertEqual(self.js["nullGpsParkText"], timelogic.gps_park_confirm_text(None))
+        self.assertEqual(
+            self.js["gpsParkButtons"],
+            {"yes": timelogic.GPS_PARK_CONFIRM_YES, "no": timelogic.GPS_PARK_CONFIRM_NO},
+        )
 
     def test_every_state_reads_the_same(self):
         for name, row in STATES.items():
@@ -140,6 +155,10 @@ class Parity(unittest.TestCase):
                 self.assertEqual(js["canChoose"], timelogic.can_choose(t, False))
                 self.assertEqual(js["canChooseUnsupported"], timelogic.can_choose(t, True))
                 self.assertEqual(js["rtc"], timelogic.rtc_note(t))
+                self.assertEqual(js["gpsParkStr"], timelogic.gps_park_needs_confirm("gps-receiver", t))
+                self.assertEqual(js["gpsParkObj"], timelogic.gps_park_needs_confirm("gps-receiver", t))
+                self.assertEqual(js["gpsParkOther"], timelogic.gps_park_needs_confirm("gnss-ublox", t))
+                self.assertEqual(js["gpsParkText"], timelogic.gps_park_confirm_text(t))
 
     def test_every_poll_means_the_same(self):
         for name, (code, stdout, stderr) in POLLS.items():

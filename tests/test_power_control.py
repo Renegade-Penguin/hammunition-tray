@@ -9,10 +9,12 @@ are fixed enums, so a manifest cannot smuggle a shell line through them.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import dataclasses
 import os
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -187,13 +189,15 @@ def test_plan_park_writes_authorized_then_power_control(sysfs_root: Path) -> Non
     )
 
 
-def test_plan_wake_writes_only_authorized(sysfs_root: Path) -> None:
+def test_plan_wake_writes_authorized_then_power_control(sysfs_root: Path) -> None:
     found, _ = parkable(
         [Match(name="gps-receiver", attached=_bus(sysfs_root, authorized="0"))],
         _entries({"method": "usb_deauthorize", "note": NOTE}),
     )
+    node = sysfs_root / "1-4"
     assert plan_wake(found[0]).writes == (
-        Write(path=str(sysfs_root / "1-4" / "authorized"), value="1"),
+        Write(path=str(node / "authorized"), value="1"),
+        Write(path=str(node / "power" / "control"), value="on"),
     )
 
 
@@ -392,15 +396,13 @@ def test_execute_shells_out_to_nothing_when_there_are_no_quiet_verbs(
 def test_execute_stops_after_the_first_failed_write_and_never_writes_the_next(
     sysfs_root: Path,
 ) -> None:
-    """MINOR fix. `plan_park` orders its writes `authorized` then
-    `power/control`, and `_usb_writes` deliberately never restores
-    `power/control` on wake -- so if the `authorized` write fails and
-    `execute()` carried on to write `power/control` anyway, the device would
-    be left with runtime PM enabled while still authorized and live, and no
-    shipped verb undoes it. Only `authorized` exists here at all: if
-    `execute()` reached the second write, it would raise `FileNotFoundError`
-    for a missing `power/control` file rather than silently succeeding,
-    which is what proves the second write was never attempted.
+    """`plan_park` orders its writes `authorized` then `power/control`: if the
+    `authorized` write fails and `execute()` carried on to write `power/control`
+    anyway, the device would be left with runtime PM enabled while still
+    authorized and live. Only `authorized` exists here at all: if `execute()`
+    reached the second write, it would raise `FileNotFoundError` for a missing
+    `power/control` file rather than silently succeeding, which is what proves
+    the second write was never attempted.
     """
     node = sysfs_root / "1-4"
     node.mkdir()
@@ -748,3 +750,310 @@ def test_a_failed_reload_after_a_removal_says_the_old_rule_still_applies(
         "udev did not reload its rules (udevadm: not found); the removed entry "
         "still applies to a replug until udev reloads or the machine reboots"
     ]
+
+
+def test_wake_removes_kept_rule_and_reloads_udev_before_writing_authorized(
+    sysfs_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #68: removing the kept rule and reloading udev must finish BEFORE
+    `authorized=1` is written so a resetting USB GNSS receiver cannot be
+    immediately re-parked by udev."""
+    from hammunition_devctl import power
+
+    p = _node(sysfs_root)
+    assert execute(plan_park(p)) == []
+    assert (Path(p.sysfs_path) / "authorized").read_text().strip() == "0"
+    assert (Path(p.sysfs_path) / "power" / "control").read_text().strip() == "auto"
+
+    events: list[str] = []
+    auth_path = Path(p.sysfs_path) / "authorized"
+    power_path = Path(p.sysfs_path) / "power" / "control"
+    real_write_text = Path.write_text
+
+    def tracking_reload() -> str | None:
+        assert not _kept_path().exists(), "kept rule must be deleted before udev reloads"
+        assert auth_path.read_text().strip() == "0", "authorized must still be 0 during reload"
+        events.append("reload_udev")
+        return None
+
+    def tracking_write(self: Path, data: str, *args: Any, **kwargs: Any) -> int:
+        if self == auth_path:
+            events.append(f"write:authorized={data}")
+        elif self == power_path:
+            events.append(f"write:power/control={data}")
+        return real_write_text(self, data, *args, **kwargs)
+
+    monkeypatch.setattr(power, "_reload_udev", tracking_reload)
+    monkeypatch.setattr(Path, "write_text", tracking_write)
+
+    assert execute(plan_wake(p)) == []
+    assert events == ["reload_udev", "write:authorized=1", "write:power/control=on"]
+    assert auth_path.read_text().strip() == "1"
+    assert power_path.read_text().strip() == "on"
+
+
+def test_wake_restores_power_control_to_on(sysfs_root: Path) -> None:
+    p = _node(sysfs_root)
+    assert execute(plan_park(p)) == []
+    assert (Path(p.sysfs_path) / "power" / "control").read_text().strip() == "auto"
+    assert execute(plan_wake(p)) == []
+    assert (Path(p.sysfs_path) / "authorized").read_text().strip() == "1"
+    assert (Path(p.sysfs_path) / "power" / "control").read_text().strip() == "on"
+
+
+def test_read_kept_as_root_refuses_symlink_and_untrusted_file(
+    sysfs_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = sysfs_root / "other.rules"
+    target.write_text(render_kept([kept_entry(_gps())]))
+    link = _kept_path()
+    link.symlink_to(target)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    with pytest.raises(PowerError, match="not reading it as root"):
+        read_kept()
+
+    link.unlink()
+    link.write_text(render_kept([kept_entry(_gps())]))
+    link.chmod(0o666)
+    with pytest.raises(
+        PowerError,
+        match=r"(not owned by root|writable by group or other); not reading it as root",
+    ):
+        read_kept()
+
+
+def test_read_kept_as_root_returns_empty_when_absent(
+    sysfs_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    assert read_kept() == []
+
+
+def test_reload_udev_uses_absolute_path_via_runner(monkeypatch: pytest.MonkeyPatch) -> None:
+    from hammunition_devctl import power, run
+
+    seen: list[tuple[str, ...]] = []
+
+    def fake_run(argv: Sequence[str]) -> run.Result:
+        seen.append(tuple(argv))
+        return run.Result(0)
+
+    monkeypatch.setattr(power, "_udevadm_path", lambda: "/usr/bin/udevadm")
+    run.set_runner(fake_run)
+    assert power._reload_udev() is None
+    assert seen == [("/usr/bin/udevadm", "control", "--reload")]
+
+    run.set_runner(lambda argv: run.Result(1, "", "udev busy\n"))
+    assert power._reload_udev() == "udev busy"
+
+    monkeypatch.setattr(power, "_udevadm_path", lambda: None)
+    assert power._reload_udev() == "udevadm is not installed"
+
+
+def test_ensure_gps_attached_is_noop_when_gpsd_socket_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hammunition_devctl import power
+
+    monkeypatch.setattr(power, "GPSD_SOCKET", tmp_path / "missing.sock")
+    called = False
+
+    def fail_find(_: str) -> list[str]:
+        nonlocal called
+        called = True
+        return []
+
+    assert power.ensure_gps_attached(str(tmp_path / "1-4"), find_ttys=fail_find) == []
+    assert not called
+
+
+def test_ensure_gps_attached_skips_gpsdctl_when_gpsd_already_lists_tty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hammunition_devctl import power
+
+    sock = tmp_path / "gpsd.sock"
+    sock.write_text("")
+    monkeypatch.setattr(power, "GPSD_SOCKET", sock)
+    node = tmp_path / "1-4"
+    (node / "1-4:1.0" / "tty" / "ttyACM0").mkdir(parents=True)
+
+    # Direct match on /dev/ttyACM0
+    assert (
+        power.ensure_gps_attached(
+            str(node),
+            wait_s=0.0,
+            query_gpsd=lambda: {"/dev/ttyACM0"},
+            resolve_dev=lambda p: p,
+        )
+        == []
+    )
+
+    # Symlink match: /dev/gps0 -> /dev/ttyACM0
+    assert (
+        power.ensure_gps_attached(
+            str(node),
+            wait_s=0.0,
+            query_gpsd=lambda: {"/dev/gps0"},
+            resolve_dev=lambda p: "/dev/ttyACM0" if p == "/dev/gps0" else p,
+        )
+        == []
+    )
+
+
+def test_ensure_gps_attached_runs_gpsdctl_add_when_missing_from_gpsd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hammunition_devctl import power, run
+
+    sock = tmp_path / "gpsd.sock"
+    sock.write_text("")
+    monkeypatch.setattr(power, "GPSD_SOCKET", sock)
+    monkeypatch.setattr(power, "_gpsdctl_path", lambda: "/usr/sbin/gpsdctl")
+
+    calls: list[tuple[str, ...]] = []
+    run.set_runner(lambda argv: (calls.append(tuple(argv)), run.Result(0))[1])
+
+    # Simulate tty appearing on the second poll (USB-serial layout)
+    node = tmp_path / "1-4"
+    polls = 0
+    now = [0.0]
+
+    def fake_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    def fake_find(_: str) -> list[str]:
+        nonlocal polls
+        polls += 1
+        if polls >= 2:
+            (node / "1-4:1.0" / "ttyUSB0" / "tty" / "ttyUSB0").mkdir(parents=True, exist_ok=True)
+        return power._find_ttys(str(node))
+
+    problems = power.ensure_gps_attached(
+        str(node),
+        wait_s=1.0,
+        poll_s=0.1,
+        sleep=fake_sleep,
+        monotonic=lambda: now[0],
+        find_ttys=fake_find,
+        query_gpsd=lambda: set(),
+        resolve_dev=lambda p: p,
+    )
+    assert problems == []
+    assert calls == [("/usr/sbin/gpsdctl", "add", "/dev/ttyUSB0")]
+
+
+def test_ensure_gps_attached_supports_sibling_interface_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hammunition_devctl import power, run
+
+    sock = tmp_path / "gpsd.sock"
+    sock.write_text("")
+    monkeypatch.setattr(power, "GPSD_SOCKET", sock)
+    monkeypatch.setattr(power, "_gpsdctl_path", lambda: "/usr/sbin/gpsdctl")
+    node = tmp_path / "1-4"
+    node.mkdir()
+    (tmp_path / "1-4:1.0" / "tty" / "ttyACM0").mkdir(parents=True)
+
+    calls: list[tuple[str, ...]] = []
+    run.set_runner(lambda argv: (calls.append(tuple(argv)), run.Result(0))[1])
+
+    problems = power.ensure_gps_attached(
+        str(node),
+        wait_s=0.0,
+        query_gpsd=lambda: None,
+        resolve_dev=lambda p: p,
+    )
+    assert problems == []
+    assert calls == [("/usr/sbin/gpsdctl", "add", "/dev/ttyACM0")]
+
+
+def test_ensure_gps_attached_reports_missing_or_failing_gpsdctl_and_missing_tty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hammunition_devctl import power, run
+
+    sock = tmp_path / "gpsd.sock"
+    sock.write_text("")
+    monkeypatch.setattr(power, "GPSD_SOCKET", sock)
+    node = tmp_path / "1-4"
+    node.mkdir()
+
+    # No tty appears within bounded wait
+    now = [0.0]
+    problems = power.ensure_gps_attached(
+        str(node),
+        wait_s=0.5,
+        poll_s=0.25,
+        sleep=lambda s: now.__setitem__(0, now[0] + s),
+        monotonic=lambda: now[0],
+        query_gpsd=lambda: set(),
+    )
+    assert len(problems) == 1 and "no tty appeared" in problems[0]
+
+    # tty appears, gpsdctl missing
+    (node / "1-4:1.0" / "tty" / "ttyACM0").mkdir(parents=True)
+    monkeypatch.setattr(power, "_gpsdctl_path", lambda: None)
+    problems = power.ensure_gps_attached(
+        str(node),
+        wait_s=0.0,
+        query_gpsd=lambda: set(),
+        resolve_dev=lambda p: p,
+    )
+    assert len(problems) == 1 and "gpsdctl is not installed" in problems[0]
+
+    # tty appears, gpsdctl fails
+    monkeypatch.setattr(power, "_gpsdctl_path", lambda: "/usr/sbin/gpsdctl")
+    run.set_runner(lambda argv: run.Result(1, "", "socket refused\n"))
+    problems = power.ensure_gps_attached(
+        str(node),
+        wait_s=0.0,
+        query_gpsd=lambda: set(),
+        resolve_dev=lambda p: p,
+    )
+    assert len(problems) == 1 and "gpsdctl add failed (socket refused)" in problems[0]
+
+
+def test_query_gpsd_devices_parses_devices_response_and_handles_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import socket
+
+    from hammunition_devctl import power
+
+    class _FakeSock:
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = list(chunks)
+            self.sent: list[bytes] = []
+
+        def __enter__(self) -> _FakeSock:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def settimeout(self, timeout: float) -> None:
+            pass
+
+        def sendall(self, data: bytes) -> None:
+            self.sent.append(data)
+
+        def recv(self, size: int) -> bytes:
+            return self._chunks.pop(0) if self._chunks else b""
+
+    fake = _FakeSock(
+        [
+            b'{"class":"VERSION","release":"3.25"}\r\n',
+            b'{"class":"DEVICES","devices":[{"path":"/dev/ttyACM0"},{"path":"/dev/gps0"}]}\r\n',
+        ]
+    )
+    monkeypatch.setattr(socket, "create_connection", lambda addr, timeout=None: fake)
+    assert power._query_gpsd_devices() == {"/dev/ttyACM0", "/dev/gps0"}
+    assert fake.sent == [b"?DEVICES;\n"]
+
+    def _refuse(addr: object, timeout: object = None) -> object:
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(socket, "create_connection", _refuse)
+    assert power._query_gpsd_devices() is None

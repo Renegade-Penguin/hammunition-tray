@@ -23,29 +23,33 @@ disclose the same thing.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
-import shutil
-import subprocess
+import socket
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from hammunition_devctl import datafiles, run
 from hammunition_devctl.model import DeviceEntry, Match, PowerMethod, QuietVerb
 from hammunition_devctl.rootfiles import atomic_write, dir_lock
 
 if TYPE_CHECKING:  # pragma: no cover
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
 
 
 __all__ = [
     "ALLOWED_ROOTS",
+    "GPSD_SOCKET",
     "KEPT_RULES",
     "KeptEntry",
     "Parkable",
     "PowerError",
     "PowerPlan",
     "Write",
+    "ensure_gps_attached",
     "execute",
     "guard",
     "kept_entry",
@@ -319,7 +323,7 @@ def parkable(
     matches: list[Match],
     entries: Mapping[str, DeviceEntry],
 ) -> tuple[list[Parkable], list[tuple[str, str]]]:
-    """Which matched, attached devices can be parked — and which cannot, with why.
+    """Which matched, attached devices can be parked - and which cannot, with why.
 
     An **ambiguous** match (D-028) is parkable. D-028 governs giving a device a
     persistent name, where being wrong is silent and permanent; parking is a
@@ -374,11 +378,14 @@ def _usb_writes(p: Parkable, *, park: bool) -> tuple[Write, ...]:
             Write(path=guard(str(node / "authorized")), value="0"),
             Write(path=guard(str(node / "power" / "control")), value="auto"),
         )
-    # Waking writes `authorized` alone. Restoring power/control to "on" would
-    # undo a runtime-PM setting the operator or a udev rule may own -- the
-    # DW5930e on the field laptop has exactly such a rule -- and an authorized
-    # device is not suspended in any case.
-    return (Write(path=guard(str(node / "authorized")), value="1"),)
+    # Parking set power/control to "auto" so the port could suspend. Restore it
+    # to "on" after re-authorizing so USB runtime PM does not autosuspend a
+    # CDC-ACM GNSS receiver before gpsd opens it. PCIe modems use pci_runtime
+    # and never reach _usb_writes.
+    return (
+        Write(path=guard(str(node / "authorized")), value="1"),
+        Write(path=guard(str(node / "power" / "control")), value="on"),
+    )
 
 
 def _plan(p: Parkable, *, park: bool) -> PowerPlan:
@@ -427,22 +434,205 @@ def plan_forget(entry: KeptEntry) -> PowerPlan:
     return PowerPlan(writes=(), quiet=(), restore=True, forget=entry)
 
 
+UDEVADM_PATHS: tuple[str, ...] = ("/usr/bin/udevadm", "/sbin/udevadm")
+GPSD_SOCKET = Path("/run/gpsd.sock")
+GPSD_HOST = "127.0.0.1"
+GPSD_PORT = 2947
+GPSD_QUERY_TIMEOUT_S = 2.0
+GPSD_QUERY_MAX_BYTES = 65536
+GPSD_QUERY_MAX_LINES = 8
+GPS_WAKE_WAIT_S = 5.0
+GPS_WAKE_POLL_S = 0.25
+GPSDCTL_PATHS: tuple[str, ...] = ("/usr/sbin/gpsdctl", "/sbin/gpsdctl")
+_TTY_NAME = re.compile(r"tty[A-Za-z0-9_.-]{1,32}")
+
+
 def read_kept() -> list[KeptEntry]:
     path = Path(KEPT_RULES)
+    if os.geteuid() == 0:
+        notes: list[str] = []
+        text = datafiles.read_text_as_root(path, notes)
+        if text is None:
+            if notes:
+                raise PowerError("; ".join(notes))
+            return []
+        return parse_kept(text)
     if not path.exists():
         return []
     return parse_kept(path.read_text())
 
 
+def _udevadm_path() -> str | None:
+    for candidate in UDEVADM_PATHS:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
 def _reload_udev() -> str | None:
-    if shutil.which("udevadm") is None:
-        return "udevadm is not on PATH"
-    result = subprocess.run(
-        ["udevadm", "control", "--reload"], capture_output=True, text=True, check=False
-    )
-    return (
-        None if result.returncode == 0 else (result.stderr.strip() or f"exit {result.returncode}")
-    )
+    udevadm = _udevadm_path()
+    if udevadm is None:
+        return "udevadm is not installed"
+    result = run.run((udevadm, "control", "--reload"))
+    return None if result.ok else (result.stderr.strip() or f"exit {result.returncode}")
+
+
+def _gpsdctl_path() -> str | None:
+    for candidate in GPSDCTL_PATHS:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _find_ttys(sysfs_path: str) -> list[str]:
+    """Sorted tty device basenames (such as ``ttyACM0``) under ``sysfs_path``.
+
+    Checks CDC-ACM (``<node>/*/tty/tty*``), USB-serial (``<node>/*/*/tty/tty*``),
+    and sibling interface symlinks under the bus directory
+    (``<parent>/<address>:*/tty/tty*``).
+    """
+    node = Path(sysfs_path)
+    found: set[str] = set()
+    for matches in (node.glob("*/tty/tty*"), node.glob("*/*/tty/tty*")):
+        for entry in matches:
+            if _TTY_NAME.fullmatch(entry.name):
+                found.add(entry.name)
+    if not found and node.name:
+        for matches in (
+            node.parent.glob(f"{node.name}:*/tty/tty*"),
+            node.parent.glob(f"{node.name}:*/*/tty/tty*"),
+        ):
+            for entry in matches:
+                if _TTY_NAME.fullmatch(entry.name):
+                    found.add(entry.name)
+    return sorted(found)
+
+
+def _query_gpsd_devices() -> set[str] | None:
+    """Ask local gpsd (``?DEVICES;``) which device paths it currently watches.
+
+    Returns ``None`` if gpsd cannot be reached or does not answer cleanly
+    within ``GPSD_QUERY_TIMEOUT_S``.
+    """
+    deadline = time.monotonic() + GPSD_QUERY_TIMEOUT_S
+    try:
+        with socket.create_connection(
+            (GPSD_HOST, GPSD_PORT), timeout=GPSD_QUERY_TIMEOUT_S
+        ) as sock:
+            sock.settimeout(GPSD_QUERY_TIMEOUT_S)
+            sock.sendall(b"?DEVICES;\n")
+            buf = b""
+            lines_seen = 0
+            while len(buf) < GPSD_QUERY_MAX_BYTES and lines_seen < GPSD_QUERY_MAX_LINES:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                sock.settimeout(remaining)
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf and lines_seen < GPSD_QUERY_MAX_LINES:
+                    raw_line, buf = buf.split(b"\n", 1)
+                    lines_seen += 1
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        doc = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(doc, dict) and doc.get("class") == "DEVICES":
+                        raw_devices = doc.get("devices")
+                        if not isinstance(raw_devices, list):
+                            return None
+                        paths: set[str] = set()
+                        for item in raw_devices:
+                            if isinstance(item, dict):
+                                dev_path = item.get("path")
+                                if isinstance(dev_path, str):
+                                    paths.add(dev_path)
+                        return paths
+    except OSError:
+        return None
+    return None
+
+
+def _gpsd_has_tty(
+    devices: Iterable[str],
+    tty_name: str,
+    *,
+    resolve: Callable[[str], str] = os.path.realpath,
+) -> bool:
+    dev_path = f"/dev/{tty_name}"
+    target_real = resolve(dev_path)
+    for path in devices:
+        if path == dev_path:
+            return True
+        if path.startswith("/dev/") and resolve(path) == target_real:
+            return True
+    return False
+
+
+def ensure_gps_attached(
+    sysfs_path: str,
+    *,
+    wait_s: float = GPS_WAKE_WAIT_S,
+    poll_s: float = GPS_WAKE_POLL_S,
+    sleep: Callable[[float], None] = time.sleep,
+    monotonic: Callable[[], float] = time.monotonic,
+    find_ttys: Callable[[str], list[str]] | None = None,
+    query_gpsd: Callable[[], set[str] | None] | None = None,
+    resolve_dev: Callable[[str], str] = os.path.realpath,
+) -> list[str]:
+    """Wait briefly for a woken GNSS receiver's tty and ensure gpsd watches it.
+
+    No-op when ``GPSD_SOCKET`` does not exist (gpsd is not running or not
+    installed). Otherwise waits up to ``wait_s`` for a tty under
+    ``sysfs_path``; if gpsd does not already list it, runs ``gpsdctl add``.
+    Returns any problems encountered (empty list on success or no-op).
+    """
+    if not GPSD_SOCKET.exists():
+        return []
+    lookup = _find_ttys if find_ttys is None else find_ttys
+    deadline = monotonic() + max(0.0, wait_s)
+    ttys = lookup(sysfs_path)
+    while not ttys:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            break
+        sleep(min(poll_s, remaining))
+        ttys = lookup(sysfs_path)
+    if not ttys:
+        return [
+            f"gps-receiver woke at {sysfs_path}, but no tty appeared within "
+            f"{wait_s:g} s for gpsd to attach"
+        ]
+    listed = (_query_gpsd_devices if query_gpsd is None else query_gpsd)()
+    missing = [
+        tty
+        for tty in ttys
+        if listed is None or not _gpsd_has_tty(listed, tty, resolve=resolve_dev)
+    ]
+    if not missing:
+        return []
+    gpsdctl = _gpsdctl_path()
+    if gpsdctl is None:
+        joined = ", ".join(f"/dev/{tty}" for tty in missing)
+        return [
+            f"gps-receiver woke ({joined}), but gpsdctl is not installed "
+            f"so it could not be re-added to gpsd"
+        ]
+    problems: list[str] = []
+    for tty in missing:
+        dev_path = f"/dev/{tty}"
+        result = run.run((gpsdctl, "add", dev_path))
+        if not result.ok:
+            detail = result.stderr.strip() or f"exit {result.returncode}"
+            problems.append(
+                f"gps-receiver woke ({dev_path}), but gpsdctl add failed ({detail})"
+            )
+    return problems
 
 
 def _write_kept(entries: list[KeptEntry]) -> None:
@@ -518,31 +708,39 @@ def execute(plan: PowerPlan) -> list[str]:
     escape hatch built in.
 
     **A failed write stops the plan; it does not move on to the next one.**
-    ``plan_park`` orders its writes ``authorized`` then ``power/control``,
-    and ``_usb_writes`` deliberately never restores ``power/control`` on
-    wake -- doing so would clobber a runtime-PM setting the operator or a
-    udev rule may already own. If the ``authorized`` write raised or did not
-    read back and the loop carried on to write ``power/control`` anyway, the
-    device would be left with runtime PM enabled while still authorized and
-    live -- a side effect no shipped verb undoes, since `wake` only ever
-    writes ``authorized``. Stopping at the first problem leaves every write
-    after it untouched instead.
+    ``plan_park`` orders its writes ``authorized`` then ``power/control``;
+    if the ``authorized`` write raised or did not read back and the loop
+    carried on to write ``power/control`` anyway, the device would be left
+    with runtime PM enabled while still authorized and live. Stopping at the
+    first problem leaves every write after it untouched instead.
+
+    **On wake, the kept-parked udev rule is removed and udev reloaded before
+    writing ``authorized=1``.** A USB GNSS receiver that resets or
+    re-enumerates during wake would otherwise match the stale kept rule and
+    be immediately re-parked by udev.
     """
+    guarded = [(write, Path(guard(write.path))) for write in plan.writes]
     problems: list[str] = []
-    for write in plan.writes:
-        target = Path(guard(write.path))
+    kept_before = plan.restore and plan.forget is not None
+    if kept_before:
+        problems.extend(_apply_kept(plan))
+    write_failed = False
+    for write, target in guarded:
         try:
             target.write_text(write.value)
         except OSError as exc:
             problems.append(f"{write.path}: could not write {write.value!r} ({exc})")
+            write_failed = True
             break
         seen = _read(target)
         if seen != write.value:
             problems.append(
-                f"{write.path}: wrote {write.value!r} and read back {seen!r} — "
+                f"{write.path}: wrote {write.value!r} and read back {seen!r} - "
                 f"the write reported success and did not take"
             )
+            write_failed = True
             break
-    if problems or (plan.keep is None and plan.forget is None):
+    if kept_before or write_failed or (plan.keep is None and plan.forget is None):
         return problems
-    return _apply_kept(plan)
+    problems.extend(_apply_kept(plan))
+    return problems

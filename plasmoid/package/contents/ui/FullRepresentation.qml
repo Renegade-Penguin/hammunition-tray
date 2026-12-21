@@ -205,6 +205,33 @@ PlasmaExtras.Representation {
                 }
             }
 
+            ColumnLayout {
+                Layout.fillWidth: true
+                visible: !root.helperMissing && root.gpsParkConfirming !== null
+                spacing: Kirigami.Units.smallSpacing
+
+                PlasmaComponents.Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    text: TimeLogic.gpsParkConfirmText(root.timeState, root.tr)
+                }
+
+                RowLayout {
+                    spacing: Kirigami.Units.smallSpacing
+
+                    PlasmaComponents.Button {
+                        text: TimeLogic.gpsParkConfirmButtons(root.tr).yes
+                        enabled: !root.acting
+                        onClicked: root.confirmGpsPark()
+                    }
+
+                    PlasmaComponents.Button {
+                        text: TimeLogic.gpsParkConfirmButtons(root.tr).no
+                        onClicked: root.cancelGpsPark()
+                    }
+                }
+            }
+
             PlasmaComponents.Label {
                 Layout.fillWidth: true
                 visible: root.lastError !== ""

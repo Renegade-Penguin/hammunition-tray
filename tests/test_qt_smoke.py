@@ -758,6 +758,66 @@ class Smoke(unittest.TestCase):
         self.assertIn("setDefaultButton", src)
         self.assertIn("UPLINK_CONFIRM_NO", src)
 
+    def test_parking_gps_receiver_while_following_gps_asks_first(self):
+        from hammunition_tray_qt import timelogic
+        from hammunition_tray_qt.logic import ProcResult
+        from hammunition_tray_qt.tray import Tray
+
+        for accept in (False, True):
+            with self.subTest(accept=accept):
+                asked = []
+                runner = FakeRunner()
+                runner.answers["state"] = ProcResult(
+                    started=True,
+                    stdout=json.dumps([row(name="gps-receiver", summary="USB GNSS receiver")]),
+                )
+                runner.answers["time state"] = _time_ok(STATES["follows-gps"])
+                tray = Tray(runner=runner, confirm=lambda text: (asked.append(text), accept)[1])
+                self.addCleanup(tray.close)
+                tray.refresh()
+                del runner.calls[:]
+                self.action(tray, "USB GNSS receiver (1-4)").trigger()
+                self.assertEqual(asked, [timelogic.gps_park_confirm_text(tray.state.time_state)])
+                if accept:
+                    self.assertEqual(
+                        runner.calls[0], (PKEXEC, [HELPER, "park", "gps-receiver@1-4"])
+                    )
+                else:
+                    self.assertEqual(runner.calls, [])
+                    self.assertTrue(self.action(tray, "USB GNSS receiver (1-4)").isChecked())
+
+    def test_waking_gps_receiver_or_parking_when_following_network_never_asks(self):
+        from hammunition_tray_qt.logic import ProcResult
+        from hammunition_tray_qt.tray import Tray
+
+        # Waking a parked gps-receiver in gps-only mode never asks
+        runner = FakeRunner()
+        runner.answers["state"] = ProcResult(
+            started=True,
+            stdout=json.dumps([row(name="gps-receiver", summary="USB GNSS receiver", parked=True)]),
+        )
+        runner.answers["time state"] = _time_ok(STATES["parked-gps-only"])
+        tray = Tray(runner=runner, confirm=lambda _t: self.fail("wake must not ask"))
+        self.addCleanup(tray.close)
+        tray.refresh()
+        del runner.calls[:]
+        self.action(tray, "USB GNSS receiver (1-4)").trigger()
+        self.assertEqual(runner.calls[0], (PKEXEC, [HELPER, "wake", "gps-receiver@1-4"]))
+
+        # Parking gps-receiver when ntpsec follows network in auto mode never asks
+        runner2 = FakeRunner()
+        runner2.answers["state"] = ProcResult(
+            started=True,
+            stdout=json.dumps([row(name="gps-receiver", summary="USB GNSS receiver", parked=False)]),
+        )
+        runner2.answers["time state"] = _time_ok(STATES["follows-network"])
+        tray2 = Tray(runner=runner2, confirm=lambda _t: self.fail("network time must not ask"))
+        self.addCleanup(tray2.close)
+        tray2.refresh()
+        del runner2.calls[:]
+        self.action(tray2, "USB GNSS receiver (1-4)").trigger()
+        self.assertEqual(runner2.calls[0], (PKEXEC, [HELPER, "park", "gps-receiver@1-4"]))
+
     def test_helper_missing_hides_the_groups(self):
         from hammunition_tray_qt.logic import ProcResult
 

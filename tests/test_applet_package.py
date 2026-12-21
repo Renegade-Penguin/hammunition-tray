@@ -395,6 +395,25 @@ class Time(unittest.TestCase):
         tip = self.main()[self.main().index("toolTipSubText:"):]
         self.assertIn("TimeLogic.rtcNote(timeState, root.tr)", tip)
 
+    def test_parking_gps_while_ntpsec_uses_it_asks_inline_first(self):
+        main = self.main()
+        full = self.full()
+        act = re.search(r"function act\([^)]*\)\s*\{(.*?)\n    \}", main, re.S).group(1)
+        self.assertIn("TimeLogic.gpsParkNeedsConfirm(device, timeState)", act)
+        self.assertLess(act.index("gpsParkConfirming = device"), act.index("exec.run"))
+        confirm = re.search(r"function confirmGpsPark\(\)\s*\{(.*?)\n    \}", main, re.S).group(1)
+        self.assertIn("pkexec", confirm)
+        self.assertIn("park ", confirm)
+        cancel = re.search(r"function cancelGpsPark\(\)\s*\{(.*?)\n    \}", main, re.S).group(1)
+        self.assertIn("gpsParkConfirming = null", cancel)
+        self.assertNotIn("exec.run", cancel)
+        self.assertIn("root.gpsParkConfirming !== null", full)
+        self.assertIn("TimeLogic.gpsParkConfirmText(root.timeState, root.tr)", full)
+        self.assertIn("TimeLogic.gpsParkConfirmButtons(root.tr).yes", full)
+        self.assertIn("TimeLogic.gpsParkConfirmButtons(root.tr).no", full)
+        self.assertIn("root.confirmGpsPark()", full)
+        self.assertIn("root.cancelGpsPark()", full)
+
 
 def Controls_js_uplink():
     js = read(os.path.join(UI, "controlslogic.js"))
