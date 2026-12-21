@@ -89,6 +89,7 @@ PlasmoidItem {
     property string modemError: ""
     property string modemMessage: ""
     property bool modemMessageIsError: false
+    property bool modemResetting: false
 
     // The Uplink control (`uplink state`, controlslogic.js): the row its poll
     // returned (null until the first answer), a flag for a helper without the
@@ -96,11 +97,19 @@ PlasmoidItem {
     // Repair lasts, the operator's choice and 2 h until they change it.
     // `uplinkConfirming` is the mode waiting for a yes ("" when no question
     // is open): Network Repair uses mobile data and is never run before it.
+    // `uplinkConfirmSource` records which control opened the prompt ("top" or
+    // "uplink") so only that one renders.
     property var uplinkRow: null
     property bool uplinkUnsupported: false
     property string uplinkError: ""
     property string uplinkDuration: Controls.UPLINK_DEFAULT_DURATION
     property string uplinkConfirming: ""
+    property string uplinkConfirmSource: ""
+
+    // Updated on every refresh() so time-sensitive bindings (such as the
+    // Network Repair expiry date rolling over midnight) re-evaluate even when
+    // sameRows() keeps effectiveUplink cached.
+    property double nowEpoch: Date.now() / 1000
 
     // What the operator just asked for and no poll has confirmed: shown at
     // once, replaced by the next poll, dropped if the verb fails.
@@ -217,9 +226,10 @@ PlasmoidItem {
     // Neither read needs privilege -- reading sysfs and asking ntpq do not,
     // only writing does -- so the poll runs the helper directly and no prompt
     // appears for either.
-    // All five documents on every tick: the devices, the clock, the services,
-    // the radios and the uplink. None of them needs privilege.
+    // All six documents on every tick: the devices, the clock, the services,
+    // the radios, the uplink and the modem. None of them needs privilege.
     function refresh() {
+        nowEpoch = Date.now() / 1000;
         exec.run(helper + " state");
         exec.run(helper + " time state");
         startPoll("services", helper + " services state");
@@ -227,6 +237,10 @@ PlasmoidItem {
         startPoll("uplink", helper + " uplink state");
         exec.run(helper + " modem state");
     }
+
+    // Fetch fresh state immediately when the operator opens the popup
+    // (parity with the Qt tray's menu.aboutToShow).
+    onExpandedChanged: if (expanded) root.refresh()
 
     // The epoch a services or radios poll started in, unless one is already
     // running (connecting a command that is still running does nothing, so
@@ -317,13 +331,15 @@ PlasmoidItem {
         runControl(words, Controls.radioPending(row.name, on));
     }
 
-    // Reset modem: the one fixed `modem reset`, through the same polkit action
-    // as park and wake. Nothing but the two paths is on the line.
+    // Reset modem: the one fixed modem-reset wrapper, through its own uncached
+    // polkit action (com.chiefgyk3d.hammunition.devctl.modem). Nothing
+    // but the two paths is on the line.
     function resetModem() {
         if (acting) return;
         const row = modemRow;
         if (!Controls.modemResetEnabled(row, acting)) return;
         acting = true;
+        modemResetting = true;
         lastError = "";
         actionError = "";
         modemMessage = "";
@@ -334,27 +350,31 @@ PlasmoidItem {
     // Uplink: Auto or Network Repair, always direct (the manager runs as the user,
     // so never pkexec or sudo). Network Repair asks first: the question is
     // `uplinkConfirming`, answered by confirmUplink() or cancelUplink().
-    function setUplink(mode) {
+    function setUplink(mode, source) {
         if (acting || effectiveUplink === null) return;
         if (!Controls.uplinkEnabled(effectiveUplink, acting)) return;
         if (Controls.uplinkChecked(effectiveUplink, mode)) return;
         if (Controls.uplinkNeedsConfirm(mode)) {
+            uplinkConfirmSource = source === "top" ? "top" : "uplink";
             uplinkConfirming = mode;
             return;
         }
         uplinkConfirming = "";
+        uplinkConfirmSource = "";
         runUplink(mode);
     }
 
     function confirmUplink() {
         const mode = uplinkConfirming;
         uplinkConfirming = "";
+        uplinkConfirmSource = "";
         if (mode !== "" && effectiveUplink !== null && Controls.uplinkEnabled(effectiveUplink, acting))
             runUplink(mode);
     }
 
     function cancelUplink() {
         uplinkConfirming = "";
+        uplinkConfirmSource = "";
     }
 
     function runUplink(mode) {
@@ -383,7 +403,7 @@ PlasmoidItem {
         if (!Controls.repairEnabled(effectiveUplink, acting)) return;
         const next = Controls.repairNextMode(effectiveUplink);
         if (Controls.uplinkNeedsConfirm(next)) expanded = true;
-        setUplink(next);
+        setUplink(next, "top");
     }
 
     // A failed verb takes back exactly the request it added.
@@ -447,11 +467,18 @@ PlasmoidItem {
 
         if (kind === "modem_reset") {
             // The helper's own outcome line, read against a closed list
-            // (controlslogic.js). A dismissed prompt says nothing.
+            // (controlslogic.js). A dismissed prompt says nothing; a missing
+            // polkit agent is reported in actionError like every other pkexec
+            // action (parity with logic.py's apply_modem_reset).
             acting = false;
-            const said = Controls.modemResetMessage(code, stdout, stderr, root.tr);
-            modemMessage = said.message;
-            modemMessageIsError = said.error;
+            modemResetting = false;
+            if (code === 127 && stderr.toLowerCase().indexOf("no authentication agent") !== -1) {
+                actionError = i18n("No polkit authentication agent is running, so no password prompt could appear. Install one (polkit-kde-agent-1) and log in again.");
+            } else {
+                const said = Controls.modemResetMessage(code, stdout, stderr, root.tr);
+                modemMessage = said.message;
+                modemMessageIsError = said.error;
+            }
             refresh();
             return;
         }
@@ -596,7 +623,7 @@ PlasmoidItem {
         else text = i18np("%1 device parked", "%1 devices parked", parkedCount);
         const rtc = TimeLogic.rtcNote(timeState, root.tr);
         if (rtc !== "") text = text + "\n" + rtc;
-        const repair = effectiveUplink === null ? "" : Controls.repairTooltip(effectiveUplink, Date.now() / 1000, root.tr);
+        const repair = effectiveUplink === null ? "" : Controls.repairTooltip(effectiveUplink, root.nowEpoch, root.tr);
         return repair !== "" ? text + "\n" + repair : text;
     }
 

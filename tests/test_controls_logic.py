@@ -678,7 +678,7 @@ class Menu(unittest.TestCase):
         s = logic.apply_poll(TrayState(), ok(json.dumps([{"name": "gnss-ublox", "summary": "u-blox", "address": "1-4",
                                                           "parked": False, "kept": False, "attached": True}])))[0]
         [e] = entries(s, "toggle")
-        self.assertEqual((e.text, e.checked, e.verb), ("u-blox (1-4) — awake", True, "park"))
+        self.assertEqual((e.text, e.checked, e.verb), ("u-blox (1-4) - awake", True, "park"))
 
     def test_service_rows(self):
         s = with_services("d2")
@@ -686,7 +686,7 @@ class Menu(unittest.TestCase):
         logins = entries(s, "service-login")
         self.assertEqual(len(runs), 5)
         self.assertEqual(len(logins), 5)
-        self.assertEqual(runs[0].text, "gps-tether — GPS position for QMapShack and the browser map on 127.0.0.1")
+        self.assertEqual(runs[0].text, "gps-tether - GPS position for QMapShack and the browser map on 127.0.0.1")
         self.assertEqual(logins[0].text, "↳ Start at login")
         self.assertEqual((runs[0].checked, runs[0].enabled, runs[0].verb), (True, True, "stop"))
         self.assertEqual((logins[0].checked, logins[0].enabled, logins[0].verb), (True, True, "disable"))
@@ -705,14 +705,14 @@ class Menu(unittest.TestCase):
         texts = [(e.text, e.checked, e.enabled) for e in entries(s, "radio")]
         self.assertEqual(
             texts,
-            [("Mobile broadband (WWAN) — cdc-wdm0", True, True),
-             ("Wi-Fi — wlan0", True, True),
+            [("Mobile broadband (WWAN) - cdc-wdm0", True, True),
+             ("Wi-Fi - wlan0", True, True),
              ("Bluetooth", True, True)],
         )
 
     def test_an_absent_tool_row_names_the_tool_and_is_disabled(self):
         [e] = entries(with_radios("tool-missing"), "radio")
-        self.assertEqual(e.text, "Bluetooth — not available: bluetoothctl is not installed")
+        self.assertEqual(e.text, "Bluetooth - not available: bluetoothctl is not installed")
         self.assertFalse(e.enabled)
 
     def test_before_the_first_poll_and_when_empty(self):

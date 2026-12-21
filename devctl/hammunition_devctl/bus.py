@@ -36,7 +36,8 @@ def _read(path: Path) -> str | None:
 
 
 def read_usb_bus(root: Path | None = None) -> list[AttachedDevice]:
-    """Every USB device sysfs reports, deduplicated by identifier and serial.
+    """Every USB device sysfs reports, deduplicated by identifier and serial
+    when present, or by sysfs path when serial is absent.
 
     An absent ``/sys/bus/usb/devices`` is an empty list, not an error: a
     container without USB passthrough is a normal place to run this.
@@ -44,7 +45,7 @@ def read_usb_bus(root: Path | None = None) -> list[AttachedDevice]:
     base = root or USB_DEVICES
     if not base.is_dir():
         return []
-    seen: dict[tuple[str, str, str | None], AttachedDevice] = {}
+    seen: dict[tuple[str, str, str | None, str | None], AttachedDevice] = {}
     for entry in sorted(base.iterdir()):
         vendor = _read(entry / "idVendor")
         product = _read(entry / "idProduct")
@@ -58,7 +59,13 @@ def read_usb_bus(root: Path | None = None) -> list[AttachedDevice]:
             serial=_read(entry / "serial"),
             sysfs_path=str(entry),
         )
-        seen.setdefault((device.vendor, device.product, device.serial), device)
+        key = (
+            device.vendor,
+            device.product,
+            device.serial,
+            None if device.serial else device.sysfs_path,
+        )
+        seen.setdefault(key, device)
     return list(seen.values())
 
 

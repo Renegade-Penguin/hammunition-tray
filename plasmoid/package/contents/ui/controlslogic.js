@@ -108,8 +108,8 @@ function strings(tr) {
     };
 }
 
-// The Modem group's fixed sentences. Applet only: the Qt tray has no such
-// group yet, so these stay out of the table the parity test holds equal.
+// The Modem group's fixed sentences. Shared with the Qt tray's controls.py
+// (MODEM_STRINGS) and held equal by tests/test_modem_logic.py.
 function modemStrings(tr) {
     return {
         group_modem: tr("Modem"),

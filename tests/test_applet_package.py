@@ -311,6 +311,16 @@ class ActionErrors(unittest.TestCase):
         self.assertIn("no authentication agent", action)
         self.assertIn("polkit-kde-agent-1", action)
 
+    def test_modem_reset_reports_missing_polkit_agent(self):
+        main = read(os.path.join(UI, "main.qml"))
+        start = main.index('if (kind === "modem_reset")')
+        end = main.index('if (kind === "services"', start)
+        branch = main[start:end]
+        self.assertIn("code === 127", branch)
+        self.assertIn("no authentication agent", branch)
+        self.assertIn("actionError =", branch)
+        self.assertIn("polkit-kde-agent-1", branch)
+
 
 class Time(unittest.TestCase):
     """The Time section (Hammunition D-058). The same two guarantees as the
@@ -350,9 +360,9 @@ class Time(unittest.TestCase):
         self.assertIn('actionError = "";', self.set_time_mode())
 
     def test_the_time_poll_has_its_own_error(self):
-        main = self.main()
+        main = read(os.path.join(UI, "main.qml"))
         self.assertIn('property string timeError: ""', main)
-        branch = main[main.index('if (kind === "time")') : main.index('if (kind === "services" ||')]
+        branch = main[main.index('if (kind === "time")') : main.index('if (kind === "modem")')]
         self.assertIn("timeError = out.error", branch)
         self.assertNotIn("lastError", branch)
         self.assertNotIn("actionError", branch)
@@ -615,7 +625,7 @@ class Controls(unittest.TestCase):
         full = self.full()
         self.assertLess(full.index("group_radios"), full.index("group_uplink"))
         self.assertLess(full.index("group_uplink"), full.index('i18n("Time")'))
-        self.assertIn("Controls.uplinkIndicator(root.effectiveUplink, Date.now() / 1000, root.tr)", full)
+        self.assertIn("Controls.uplinkIndicator(root.effectiveUplink, root.nowEpoch, root.tr)", full)
         self.assertIn("root.confirmUplink()", full)
         self.assertIn("root.cancelUplink()", full)
         self.assertIn("root.setUplink(wanted)", full)
@@ -645,7 +655,7 @@ class Controls(unittest.TestCase):
     def test_the_tooltip_says_network_repair_and_until_when(self):
         main = self.main()
         tip = main[main.index("toolTipSubText:") : main.index("compactRepresentation:")]
-        self.assertIn("Controls.repairTooltip(effectiveUplink, Date.now() / 1000, root.tr)", tip)
+        self.assertIn("Controls.repairTooltip(effectiveUplink, root.nowEpoch, root.tr)", tip)
 
     def test_a_right_click_action_toggles_it_and_opens_the_question(self):
         main = self.main()
@@ -690,3 +700,36 @@ class Controls(unittest.TestCase):
         self.assertIn("root.servicesUnsupported", full)
         self.assertIn("root.radiosUnsupported", full)
         self.assertIn("root.uplinkUnsupported", full)
+
+    def test_only_one_network_repair_confirmation_renders_at_a_time(self):
+        main, full = self.main(), self.full()
+        self.assertIn('property string uplinkConfirmSource: ""', main)
+        self.assertIn('setUplink(next, "top")', self.uplink_fn("toggleRepair"))
+        self.assertIn("uplinkConfirmSource =", self.uplink_fn("setUplink"))
+        self.assertIn('uplinkConfirmSource = ""', self.uplink_fn("confirmUplink"))
+        self.assertIn('uplinkConfirmSource = ""', self.uplink_fn("cancelUplink"))
+        vis_lines = re.findall(r"visible:[^\n]*uplinkConfirming[^\n]*", full)
+        self.assertEqual(len(vis_lines), 2)
+        self.assertTrue(any('root.uplinkConfirmSource === "top"' in line for line in vis_lines))
+        self.assertTrue(any('root.uplinkConfirmSource === "uplink"' in line for line in vis_lines))
+
+    def test_modem_resetting_state_is_separate_from_acting(self):
+        main, full = self.main(), self.full()
+        self.assertIn("property bool modemResetting: false", main)
+        reset_body = self.uplink_fn("resetModem")
+        self.assertIn("modemResetting = true", reset_body)
+        branch = main[main.index('if (kind === "modem_reset")') : main.index('if (kind === "services"')]
+        self.assertIn("modemResetting = false", branch)
+        self.assertIn(
+            "text: root.modemResetting ? Controls.modemStrings(root.tr).modem_resetting : Controls.modemStrings(root.tr).modem_reset",
+            full,
+        )
+        self.assertNotIn("root.acting ? Controls.modemStrings", full)
+
+    def test_reactive_now_epoch_and_refresh_on_open(self):
+        main, full = self.main(), self.full()
+        self.assertIn("property double nowEpoch: Date.now() / 1000", main)
+        self.assertIn("nowEpoch = Date.now() / 1000", self.refresh())
+        self.assertIn("onExpandedChanged: if (expanded) root.refresh()", main)
+        self.assertNotIn("Date.now()", full)
+        self.assertNotIn("repairTooltip(effectiveUplink, Date.now()", main)

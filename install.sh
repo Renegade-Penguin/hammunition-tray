@@ -11,6 +11,7 @@
 #
 #   /usr/local/lib/hammunition-devctl/          the helper's code, root-owned
 #   /usr/local/libexec/hammunition-devctl       a /bin/sh wrapper polkit authorises
+#   /usr/local/libexec/hammunition-devctl-modem a /bin/sh wrapper for modem reset
 #   /usr/share/polkit-1/actions/com.chiefgyk3d.hammunition.devctl.policy
 #
 # The helper's code is COPIED to /usr/local/lib, never run from this checkout:
@@ -174,8 +175,9 @@ install_helper() {
         return 0
     fi
 
-    if [[ -e "${root}${wrapper}-modem" ]] && ! grep -qxF "${mark}" "${root}${wrapper}-modem"; then
+    if [[ -e "${root}${wrapper}-modem" ]] && ! grep -qxF "${mark}" "${root}${wrapper}-modem" && [[ ${force_helper} -eq 0 ]]; then
         echo "The modem wrapper at ${wrapper}-modem belongs to another installer; left alone." >&2
+        echo "Re-run with --force-helper to replace it with this one." >&2
         exit 2
     fi
 
@@ -196,6 +198,7 @@ install_helper() {
     echo "  ${root}${libdir}/hammunition-devctl           (entry, 0755)"
     echo "  ${root}${libdir}/hammunition_devctl/*.py      (${#pyfiles[@]} files, 0644)"
     echo "  ${root}${wrapper}      (wrapper running ${interpreter}, 0755)"
+    echo "  ${root}${wrapper}-modem (modem reset wrapper running ${interpreter}, 0755)"
     echo "  ${root}${policy}"
     echo "It is copied, not linked: root never runs code from this checkout."
 
@@ -214,8 +217,10 @@ install_helper() {
         "$(dirname "${root}${wrapper}")" "$(dirname "${root}${policy}")"
     "${as_root[@]}" install -m 0755 "${src}/devctl/hammunition-devctl" "${root}${libdir}/hammunition-devctl"
     "${as_root[@]}" install -m 0644 "${pyfiles[@]}" "${root}${libdir}/hammunition_devctl/"
-    "${as_root[@]}" install -m 0755 "${tmp}/wrapper" "${root}${wrapper}"
-    "${as_root[@]}" install -m 0755 "${tmp}/modem-wrapper" "${root}${wrapper}-modem"
+    "${as_root[@]}" install -m 0755 "${tmp}/wrapper" "${root}${wrapper}.new"
+    "${as_root[@]}" mv -f -- "${root}${wrapper}.new" "${root}${wrapper}"
+    "${as_root[@]}" install -m 0755 "${tmp}/modem-wrapper" "${root}${wrapper}-modem.new"
+    "${as_root[@]}" mv -f -- "${root}${wrapper}-modem.new" "${root}${wrapper}-modem"
     "${as_root[@]}" install -m 0644 "${tmp}/policy" "${root}${policy}"
 
     echo "Helper installed. Check it: ${wrapper} --version"
