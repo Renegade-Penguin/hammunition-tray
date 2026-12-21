@@ -160,29 +160,36 @@ class State(unittest.TestCase):
     def test_begin_disables_everything_and_clears_the_last_message(self):
         s = replace(polled("detected"), modem_message="old", modem_message_is_error=True)
         s = logic.begin_modem_reset(s)
-        self.assertEqual((s.acting, s.modem_message, s.modem_message_is_error), (True, "", False))
+        self.assertEqual(
+            (s.acting, s.modem_resetting, s.modem_message, s.modem_message_is_error),
+            (True, True, "", False),
+        )
 
     def test_the_outcome_lands_and_acting_ends(self):
         s = logic.begin_modem_reset(polled("detected"))
         s = logic.apply_modem_reset(s, ok("outcome: power-cycle\n", code=1))
         self.assertFalse(s.acting)
+        self.assertFalse(s.modem_resetting)
         self.assertEqual(s.modem_message, controls.MODEM_OUTCOME_MESSAGES["power-cycle"])
         self.assertTrue(s.modem_message_is_error)
 
     def test_pkexec_that_cannot_run_or_crashes_or_has_no_agent_is_an_action_error(self):
         base = logic.begin_modem_reset(polled("detected"))
         s = logic.apply_modem_reset(base, ProcResult(started=False))
+        self.assertFalse(s.modem_resetting)
         self.assertIn("Could not run pkexec", s.action_error)
         s = logic.apply_modem_reset(base, ProcResult(started=True, crashed=True))
+        self.assertFalse(s.modem_resetting)
         self.assertIn("stopped unexpectedly", s.action_error)
         s = logic.apply_modem_reset(base, ok(code=127, stderr="No authentication agent found"))
+        self.assertFalse(s.modem_resetting)
         self.assertIn("No polkit authentication agent", s.action_error)
         for s in (s,):
             self.assertEqual(s.modem_message, "")
 
     def test_a_dismissed_prompt_leaves_no_message_and_no_error(self):
         s = logic.apply_modem_reset(logic.begin_modem_reset(polled("detected")), ok(code=126, stderr="Dismissed"))
-        self.assertEqual((s.acting, s.modem_message, s.action_error), (False, "", ""))
+        self.assertEqual((s.acting, s.modem_resetting, s.modem_message, s.action_error), (False, False, "", ""))
 
 
 class Menu(unittest.TestCase):
@@ -212,6 +219,10 @@ class Menu(unittest.TestCase):
     def test_while_a_reset_runs_the_button_says_so_and_is_disabled(self):
         [_, _, button] = self.group(logic.begin_modem_reset(polled("detected")))
         self.assertEqual((button.text, button.enabled), ("Resetting modem…", False))
+
+    def test_unrelated_acting_keeps_reset_modem_label_while_disabled(self):
+        [_, _, button] = self.group(logic.begin_action(polled("detected")))
+        self.assertEqual((button.text, button.enabled), ("Reset modem", False))
 
     def test_the_outcome_is_shown_as_an_error_or_a_plain_line(self):
         s = logic.apply_modem_reset(logic.begin_modem_reset(polled("detected")), ok("outcome: recovered rung=2\n"))

@@ -470,7 +470,7 @@ chooses between, but that is an expectation, not a measurement.
 
 CI, the security scans and the release are the reusable workflows of
 [git-your-ship-together](https://github.com/ChiefGyk3D/git-your-ship-together)
-(GYST), pinned by commit at v1.6.3. `.github/workflows/ci.yml` calls its
+(GYST), pinned by commit SHA to a release tag. `.github/workflows/ci.yml` calls its
 Python CI (ruff, `mypy --strict` over the helper on 3.11 and 3.13 typeshed, and
 every test on Python 3.11 and 3.13) and its shell CI (shellcheck over every
 tracked script); `security.yml` calls its gitleaks, CodeQL and Scorecard jobs

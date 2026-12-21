@@ -138,8 +138,8 @@ class Smoke(unittest.TestCase):
         tray.refresh()
         self.assertEqual(runner.calls[:2], [(HELPER, ["time", "state"]), (HELPER, ["state"])])
         texts = self.texts(tray)
-        self.assertIn("u-blox GNSS receiver (1-4) — awake", texts)
-        self.assertIn("u-blox GNSS receiver (1-5) — kept off", texts)
+        self.assertIn("u-blox GNSS receiver (1-4) - awake", texts)
+        self.assertIn("u-blox GNSS receiver (1-5) - kept off", texts)
         self.assertIn("Quit", texts)
         self.assertTrue(self.action(tray, "u-blox GNSS receiver (1-4)").isChecked())
         self.assertFalse(self.action(tray, "u-blox GNSS receiver (1-5)").isChecked())
@@ -216,7 +216,7 @@ class Smoke(unittest.TestCase):
     def test_an_ampersand_in_a_summary_is_not_a_mnemonic(self):
         tray, _ = self.make([row(summary="R&D receiver")])
         tray.refresh()
-        self.assertIn("R&&D receiver (1-4) — awake", self.texts(tray))
+        self.assertIn("R&&D receiver (1-4) - awake", self.texts(tray))
 
     def test_a_long_error_is_elided_in_the_menu_and_whole_in_its_tooltip(self):
         from hammunition_tray_qt.logic import ProcResult
@@ -328,11 +328,11 @@ class Smoke(unittest.TestCase):
     def test_the_menu_has_the_three_groups_with_their_rows(self):
         tray, _ = self.services_tray()
         texts = self.texts(tray)
-        self.assertIn("gps-tether — GPS position for QMapShack and the browser map on 127.0.0.1", texts)
-        self.assertIn("rig — rigctld for this operator: not installed", texts)
+        self.assertIn("gps-tether - GPS position for QMapShack and the browser map on 127.0.0.1", texts)
+        self.assertIn("rig - rigctld for this operator: not installed", texts)
         self.assertEqual(texts.count("↳ Start at login"), 5)
-        self.assertIn("Mobile broadband (WWAN) — cdc-wdm0", texts)
-        self.assertIn("Wi-Fi — wlan0", texts)
+        self.assertIn("Mobile broadband (WWAN) - cdc-wdm0", texts)
+        self.assertIn("Wi-Fi - wlan0", texts)
         self.assertIn("Bluetooth", texts)
         self.assertTrue(self.action(tray, "gps-tether").isChecked())
         self.assertFalse(self.action(tray, "rig").isEnabled())
@@ -446,7 +446,7 @@ class Smoke(unittest.TestCase):
         self.assertEqual(texts.count("update hammunition-tray"), 2)
         self.assertFalse(any("invalid choice" in t for t in texts))
         # The devices and the clock are untouched.
-        self.assertIn("u-blox GNSS receiver (1-4) — awake", texts)
+        self.assertIn("u-blox GNSS receiver (1-4) - awake", texts)
         self.assertEqual(len(self.modes(tray)), 4)
 
     def test_a_service_name_that_is_not_an_allow_list_name_never_runs(self):
@@ -466,7 +466,7 @@ class Smoke(unittest.TestCase):
         runner.answers["radio state"] = _doc_ok(RADIOS["tool-missing"])
         tray.refresh()
         a = self.action(tray, "Bluetooth")
-        self.assertEqual(a.text(), "Bluetooth — not available: bluetoothctl is not installed")
+        self.assertEqual(a.text(), "Bluetooth - not available: bluetoothctl is not installed")
         self.assertFalse(a.isEnabled())
 
     # -- the Modem group (`modem state`, `pkexec modem reset`) ----------------

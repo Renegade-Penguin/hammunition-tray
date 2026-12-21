@@ -81,6 +81,9 @@ remove_helper() {
 
     echo "Removing, as root:"
     echo "  ${root}${wrapper}"
+    if [[ -f "${root}${wrapper}-modem" && ! -L "${root}${wrapper}-modem" ]] && grep -qxF "${mark}" "${root}${wrapper}-modem"; then
+        echo "  ${root}${wrapper}-modem"
+    fi
     echo "  ${root}${policy}"
     echo "  ${root}${libdir}/"
     if [[ ${assume_yes} -eq 0 ]]; then
@@ -92,7 +95,9 @@ remove_helper() {
         [[ ${answer} == [yY]* ]] || { echo "Helper kept."; return 0; }
     fi
 
-    if [[ -e "${root}${wrapper}-modem" ]] && grep -qxF "${mark}" "${root}${wrapper}-modem"; then
+    # Recheck ownership after the prompt: another installer could have replaced
+    # the modem wrapper while confirmation was waiting.
+    if [[ -f "${root}${wrapper}-modem" && ! -L "${root}${wrapper}-modem" ]] && grep -qxF "${mark}" "${root}${wrapper}-modem"; then
         "${as_root[@]}" rm -f -- "${root}${wrapper}-modem"
     fi
     "${as_root[@]}" rm -f -- "${root}${wrapper}" "${root}${policy}"
