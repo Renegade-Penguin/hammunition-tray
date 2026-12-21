@@ -612,3 +612,56 @@ def test_wrapper_root_refuses_non_root_owned_package(monkeypatch, capsys):
     monkeypatch.setattr(devctl, "_runtime_writability_findings", lambda: (None, WritabilityFinding("/user/package", WritabilityRisk.OWNED_BY_NON_ROOT)))
     assert main(["state"]) == devctl.EXIT_UNPLANNABLE
     assert "refusing" in capsys.readouterr().err
+
+
+# --- gps state and gps recover ------------------------------------------------
+
+
+def test_gps_state_cli_outputs_json_unprivileged(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(devctl, "_survey", lambda: ([], []))
+    assert main(["gps", "state"]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["status"] == "absent"
+    assert doc["gpsd_running"] is False
+    assert "lat" not in doc and "lon" not in doc
+
+
+def test_gps_recover_requires_root_and_refuses_parked_and_modem_wrapper(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Unprivileged -> exit 2 before doing anything
+    assert main(["gps", "recover"]) == 2
+    assert "needs root" in capsys.readouterr().err
+
+    # Modem wrapper must refuse gps verbs
+    monkeypatch.setenv("HAMMUNITION_WRAPPER", "modem")
+    assert main(["gps", "state"]) == 2
+    assert "designated wrapper" in capsys.readouterr().err
+    assert main(["gps", "recover"]) == 2
+    assert "designated wrapper" in capsys.readouterr().err
+
+
+def test_gps_recover_as_root_refuses_parked_and_absent_and_reports_problems(
+    as_root: None, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hammunition_devctl import gps as gps_mod
+
+    monkeypatch.setenv("HAMMUNITION_WRAPPER", "general")
+    monkeypatch.setattr(devctl, "_survey", lambda: ([_parkable("gps-receiver", "1-4", parked=True)], []))
+    assert main(["gps", "recover"]) == 2
+    assert "error: gps-receiver is parked; wake it first" in capsys.readouterr().err
+
+    monkeypatch.setattr(devctl, "_survey", lambda: ([], []))
+    assert main(["gps", "recover"]) == 2
+    assert "not a parkable" in capsys.readouterr().err
+
+    monkeypatch.setattr(devctl, "_survey", lambda: ([_parkable("gps-receiver", "1-4", parked=False)], []))
+    monkeypatch.setattr(gps_mod, "recover_gps", lambda target: ["gpsdctl add failed"])
+    assert main(["gps", "recover"]) == 1
+    assert "unverified: gpsdctl add failed" in capsys.readouterr().err
+
+    monkeypatch.setattr(gps_mod, "recover_gps", lambda target: [])
+    assert main(["gps", "recover"]) == 0
+    assert capsys.readouterr().out == ""

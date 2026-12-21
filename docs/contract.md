@@ -72,6 +72,8 @@ not change the exit code.
 | `uplink state` | no |
 | `modem state` | no |
 | `modem reset` | **yes** |
+| `gps state` | no |
+| `gps recover` | **yes** |
 | `uplink auto`, `uplink cell-first [--for DURATION]` | no (the manager runs as the caller; never pkexec or sudo) |
 | `park NAME[@ADDR] [--until-reboot]`, `wake NAME[@ADDR]` | **yes** |
 | `linger on\|off` | **yes** |
@@ -139,7 +141,14 @@ prints one JSON object with the 13 keys `mode`, `mode_set`, `daemon`, `gps`,
 `rtc`, `grants`, `dhcp_config`, `problems` (the engine's D-058 document).
 **These two verbs are the engine's**: the helper delegates to
 `hammunition.gpstime` when it can import it and otherwise exits 2 with
-`error: the Hammunition engine is not installed ...`. As root it imports the
+`error: the Hammunition engine is not installed ...`, with one read-only
+fallback for `time state`: when `chrony.service` or `chronyd.service` is
+active and `chronyc` is installed (and either the engine is not installed or
+the engine reports `daemon: null` because `ntpsec` is not active), `time state`
+returns the same 13-key JSON document with `daemon: "chrony"`, `mode: "auto"`,
+`mode_set: false`, and network peer names normalized to `"network"` (never
+leaking NTP server hostnames or IP addresses). `time mode` remains engine-only.
+As root it imports the
 engine only from a tree no account but its owner can write (the same D-056
 rule for engine imports: refused when group- or other-writable,
 a `warning:` when one non-root account owns it). The wrapper checks the
@@ -291,6 +300,49 @@ adds ` rung=1|2|3|4|4b|5|none`), and:
 
 The tool's own output is never passed on. Exit 2 also puts `error: ...` on
 stderr. This is the one verb whose stdout is not empty on exit 1 and 2.
+
+### `gps state`
+
+Argv `gps state`. No pkexec. stdout, one JSON document with 16 fixed keys:
+
+```json
+{"status": "ok", "fix_mode": "3d", "satellites_used": 9,
+ "satellites_visible": 12, "hdop": 0.9, "pdop": 1.4, "epx_m": 2.1,
+ "epy_m": 2.4, "pps": true, "device": "/dev/ttyACM0", "grid4": "FN31",
+ "grid6": "FN31pr", "utc": "2026-12-21T20:00:00Z", "age_seconds": 1.2,
+ "stale": false, "gpsd_running": true}
+```
+
+- `status` is one of `ok`, `no-fix`, `silent`, `parked`, `absent`, `gpsd-down`,
+  `error`. `fix_mode` is one of `none`, `no-fix`, `2d`, `3d`, `unknown`.
+- **OPSEC**: `grid4` and `grid6` are computed in memory from finite TPV
+  coordinates; raw `lat` and `lon` are never emitted on stdout, stderr, or in
+  logs.
+- `pps` is `true` only when `/dev/pps*` contains a non-symlink character
+  device.
+- Local `gpsd` is queried read-only on `127.0.0.1:2947` with bounded timeout
+  (1.5 s), byte cap (65536 bytes), and line cap (64 lines) only when
+  `/run/gpsd.sock` exists as a non-symlink Unix socket. Read-only telemetry
+  never drives any privileged action.
+- `stale` is `true` when `age_seconds > 30.0` or `status == "silent"`.
+
+### `gps recover`
+
+Argv `gps recover`. pkexec (general wrapper, never the modem wrapper); without
+root it exits 2. Resolves the catalogued `gps-receiver` from the USB bus:
+
+- Refuses with exit 2 (`error: gps-receiver is parked; wake it first`) if the
+  receiver is parked; it never auto-wakes a parked receiver.
+- Never reads TCP 2947.
+- Validates `/run/gpsd.sock` via `lstat` (must exist, not be a symlink, be a
+  Unix socket, and as root be root-owned and not group/other-writable inside a
+  root-owned non-group/other-writable parent directory).
+- If `method == "usb_deauthorize"` and `<sysfs_path>/power/control` exists,
+  writes `"on"` via `power.guard` and verifies read-back.
+- Discovers tty devices strictly under the receiver's sysfs node, validates
+  `/dev/<tty>` via `lstat` (non-symlink character device), and runs
+  `/usr/sbin/gpsdctl remove /dev/<tty>` (best-effort) followed by
+  `/usr/sbin/gpsdctl add /dev/<tty>`. Problems exit 1 with `unverified:` lines.
 
 ### `uplink state`
 

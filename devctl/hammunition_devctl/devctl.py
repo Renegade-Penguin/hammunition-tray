@@ -37,7 +37,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from hammunition_devctl import CONTRACT, modem, radio, services, uplink
+from hammunition_devctl import CONTRACT, chrony, gps, modem, radio, services, uplink
 from hammunition_devctl.bus import match_devices, read_usb_bus
 from hammunition_devctl.devices import Source, load_devices
 from hammunition_devctl.engine import engine_importable_as_root
@@ -301,16 +301,61 @@ def _gpstime() -> Any | None:
 def _time_state() -> int:
     """Unprivileged, like ``state``: the tray polls it without pkexec."""
     engine = _gpstime()
-    if engine is None:
-        print(_NO_ENGINE.format(what="read"), file=sys.stderr)
-        return EXIT_UNPLANNABLE
-    _, _, state = engine
     found, skipped = _survey()
     for unit, why in skipped:
         print(f"note: {unit} is not parkable right now: {why}", file=sys.stderr)
-    # Always one JSON object: the applet parses this on every poll.
-    print(json.dumps(state.gather(gps=state.gps_from(found)).as_json()))
+    if engine is not None:
+        _, _, state = engine
+        doc = state.gather(gps=state.gps_from(found)).as_json()
+        if isinstance(doc, dict) and doc.get("daemon") is None:
+            chrony_doc = chrony.read_chrony_time(found)
+            if chrony_doc is not None:
+                print(json.dumps(chrony_doc))
+                return EXIT_OK
+        # Always one JSON object: the applet parses this on every poll.
+        print(json.dumps(doc))
+        return EXIT_OK
+    chrony_doc = chrony.read_chrony_time(found)
+    if chrony_doc is not None:
+        print(json.dumps(chrony_doc))
+        return EXIT_OK
+    print(_NO_ENGINE.format(what="read"), file=sys.stderr)
+    return EXIT_UNPLANNABLE
+
+
+def _gps_state() -> int:
+    """Unprivileged read-only GPS telemetry from local gpsd."""
+    found, skipped = _survey()
+    for unit, why in skipped:
+        print(f"note: {unit} is not parkable right now: {why}", file=sys.stderr)
+    print(json.dumps(gps.read_gps(found)))
     return EXIT_OK
+
+
+def _gps_recover() -> int:
+    """Privileged gpsd recovery for an awake catalogued gps-receiver."""
+    refused = _needs_root("gps recover")
+    if refused is not None:
+        return refused
+    found, skipped = _survey()
+    for unit, why in skipped:
+        print(f"note: {unit} is not parkable right now: {why}", file=sys.stderr)
+    try:
+        target = resolve("gps-receiver", found)
+    except PowerError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_UNPLANNABLE
+    if target.parked:
+        print("error: gps-receiver is parked; wake it first", file=sys.stderr)
+        return EXIT_UNPLANNABLE
+    try:
+        problems = gps.recover_gps(target)
+    except PowerError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_UNPLANNABLE
+    for problem in problems:
+        print(f"unverified: {problem}", file=sys.stderr)
+    return EXIT_FAILED if problems else EXIT_OK
 
 
 def caller_uid() -> int:
@@ -602,6 +647,10 @@ def main(argv: list[str] | None = None) -> int:
     modem_sub = p_modem.add_subparsers(dest="modem_verb", required=True)
     modem_sub.add_parser("state", help="JSON: detected, not-detected, absent or unknown")
     modem_sub.add_parser("reset", help="run the recovery ladder once (root, one fixed command)")
+    p_gps = sub.add_parser("gps", help="the GPS receiver: state, recover")
+    gps_sub = p_gps.add_subparsers(dest="gps_verb", required=True)
+    gps_sub.add_parser("state", help="JSON: live gpsd fix status, grid square and PPS")
+    gps_sub.add_parser("recover", help="re-attach the awake GPS receiver to gpsd (root)")
     p_uplink = sub.add_parser("uplink", help="which link owns the default routes: state, auto, cell-first")
     uplink_sub = p_uplink.add_subparsers(dest="uplink_verb", required=True)
     uplink_sub.add_parser("state", help="JSON: the mode, the owner and when cell-first ends")
@@ -650,6 +699,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.modem_verb == "state":
             return _modem_state()
         return _modem_reset()
+    if args.verb == "gps":
+        if args.gps_verb == "state":
+            return _gps_state()
+        return _gps_recover()
     if args.verb == "uplink":
         if args.uplink_verb == "state":
             return _uplink_state()

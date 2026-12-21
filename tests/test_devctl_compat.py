@@ -221,6 +221,8 @@ def test_the_contract_file_documents_every_verb_the_parser_has() -> None:
         "uplink state",
         "uplink auto",
         "uplink cell-first",
+        "gps state",
+        "gps recover",
         "--version",
     ):
         assert verb in text, verb
