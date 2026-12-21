@@ -191,13 +191,16 @@ function rtcNote(t, tr) {
 
 function gpsParkNeedsConfirm(device, timeState) {
     var name = typeof device === "string" ? device : (device && typeof device.name === "string" ? device.name : "");
-    if (name !== "gps-receiver" || !timeState) return false;
+    if (name !== "gps-receiver") return false;
+    if (!timeState) return true;
     if (timeState.daemon !== "ntpsec") return false;
     return timeState.mode === "gps-only" || timeState.following === "gps";
 }
 
 function gpsParkConfirmText(timeState, tr) {
-    if (timeState && timeState.mode === "gps-only")
+    if (!timeState)
+        return tr("Clock time source is not known yet. Parking the GPS receiver may stop clock updates if GPS time is active. Park anyway?");
+    if (timeState.mode === "gps-only")
         return tr("Time mode is GPS only. Parking the GPS receiver will stop clock updates and put the clock into holdover. Park anyway?");
     return tr("The clock is currently following the GPS receiver. Parking it will drop the GPS time source and fall back to network time or holdover. Park anyway?");
 }

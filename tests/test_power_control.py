@@ -737,8 +737,9 @@ def test_park_until_reboot_of_a_kept_device_removes_its_entry(sysfs_root: Path) 
 def test_a_failed_reload_after_a_removal_says_the_old_rule_still_applies(
     sysfs_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Final review finding 8: after a removal udev still holds the old rule,
-    so "applies from the next boot" is the wrong way round."""
+    """Final review finding 8 + Daybreak #68 F1: after a removal udev still
+    holds the old rule, so "applies from the next boot" is the wrong way round,
+    and wake fails closed without writing authorized=1."""
     from hammunition_devctl import power
 
     p = _node(sysfs_root)
@@ -746,10 +747,93 @@ def test_a_failed_reload_after_a_removal_says_the_old_rule_still_applies(
     monkeypatch.setattr(power, "_reload_udev", lambda: "udevadm: not found")
     problems = execute(plan_wake(p))
     assert read_kept() == []
+    assert (Path(p.sysfs_path) / "authorized").read_text().strip() == "0"
+    assert (Path(p.sysfs_path) / "power" / "control").read_text().strip() == "auto"
     assert problems == [
         "udev did not reload its rules (udevadm: not found); the removed entry "
         "still applies to a replug until udev reloads or the machine reboots"
     ]
+
+
+def test_wake_fails_closed_without_writing_sysfs_when_kept_removal_or_reload_fails(
+    sysfs_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Daybreak #68 Finding 1: if removing the kept rule or reloading udev
+    fails on wake, execute() must NOT write authorized=1 or power/control=on."""
+    from hammunition_devctl import power
+
+    p = _node(sysfs_root)
+    assert execute(plan_park(p)) == []
+    auth_path = Path(p.sysfs_path) / "authorized"
+    power_path = Path(p.sysfs_path) / "power" / "control"
+    assert auth_path.read_text().strip() == "0"
+    assert power_path.read_text().strip() == "auto"
+
+    # Case 1: foreign line blocks kept-rule removal
+    _kept_path().write_text('ACTION=="add", RUN+="/usr/bin/true"\n')
+    problems = execute(plan_wake(p))
+    assert problems and "kept entry could not be removed" in problems[0]
+    assert auth_path.read_text().strip() == "0"
+    assert power_path.read_text().strip() == "auto"
+
+    # Case 2: kept rule removed, udev reload fails
+    _kept_path().write_text(render_kept([kept_entry(p)]))
+    monkeypatch.setattr(power, "_reload_udev", lambda: "udev reload refused")
+    problems = execute(plan_wake(p))
+    assert problems and "udev reload refused" in problems[0]
+    assert auth_path.read_text().strip() == "0"
+    assert power_path.read_text().strip() == "auto"
+
+
+def test_execute_holds_kept_directory_lock_across_kept_step_and_sysfs_writes(
+    sysfs_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Daybreak #68 Finding 2: a concurrent park/wake cannot interleave between
+    kept-rule update, udev reload, and sysfs writes because the directory flock
+    stays held across the entire execute() call."""
+    import fcntl
+
+    from hammunition_devctl import power
+
+    p = _node(sysfs_root)
+    auth_path = Path(p.sysfs_path) / "authorized"
+    real_write_text = Path.write_text
+    lock_checks: list[tuple[str, bool]] = []
+
+    def _is_locked() -> bool:
+        fd = os.open(sysfs_root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+        finally:
+            os.close(fd)
+
+    def tracking_reload() -> str | None:
+        lock_checks.append(("reload_udev", _is_locked()))
+        return None
+
+    def tracking_write(self: Path, data: str, *args: Any, **kwargs: Any) -> int:
+        if self == auth_path:
+            lock_checks.append((f"write:authorized={data}", _is_locked()))
+        return real_write_text(self, data, *args, **kwargs)
+
+    monkeypatch.setattr(power, "_reload_udev", tracking_reload)
+    monkeypatch.setattr(Path, "write_text", tracking_write)
+
+    assert execute(plan_park(p)) == []
+    assert execute(plan_wake(p)) == []
+    assert lock_checks == [
+        ("write:authorized=0", True),
+        ("reload_udev", True),
+        ("reload_udev", True),
+        ("write:authorized=1", True),
+    ]
+    # Lock must be released after execute() returns
+    assert _is_locked() is False
 
 
 def test_wake_removes_kept_rule_and_reloads_udev_before_writing_authorized(
@@ -850,6 +934,14 @@ def test_reload_udev_uses_absolute_path_via_runner(monkeypatch: pytest.MonkeyPat
     assert power._reload_udev() == "udevadm is not installed"
 
 
+def _make_unix_socket(sock_path: Path) -> Any:
+    import socket
+
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(sock_path))
+    return srv
+
+
 def test_ensure_gps_attached_is_noop_when_gpsd_socket_absent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -867,193 +959,228 @@ def test_ensure_gps_attached_is_noop_when_gpsd_socket_absent(
     assert not called
 
 
-def test_ensure_gps_attached_skips_gpsdctl_when_gpsd_already_lists_tty(
+def test_ensure_gps_attached_refuses_symlink_non_socket_and_untrusted_socket_as_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Daybreak #68 Finding 3: GPSD_SOCKET is checked with lstat, must be a
+    real Unix socket (never a symlink or regular file), and as root must be
+    root-owned and not group/other-writable."""
+    import tempfile
+
     from hammunition_devctl import power
 
-    sock = tmp_path / "gpsd.sock"
-    sock.write_text("")
-    monkeypatch.setattr(power, "GPSD_SOCKET", sock)
-    node = tmp_path / "1-4"
-    (node / "1-4:1.0" / "tty" / "ttyACM0").mkdir(parents=True)
+    # Regular file -> refused
+    reg = tmp_path / "not-a-sock"
+    reg.write_text("")
+    problems = power.ensure_gps_attached(str(tmp_path / "1-4"), gpsd_socket=reg)
+    assert len(problems) == 1 and "not a Unix socket" in problems[0]
 
-    # Direct match on /dev/ttyACM0
-    assert (
-        power.ensure_gps_attached(
-            str(node),
-            wait_s=0.0,
-            query_gpsd=lambda: {"/dev/ttyACM0"},
-            resolve_dev=lambda p: p,
-        )
-        == []
-    )
+    # Symlink -> refused
+    link = tmp_path / "link.sock"
+    link.symlink_to(reg)
+    problems = power.ensure_gps_attached(str(tmp_path / "1-4"), gpsd_socket=link)
+    assert len(problems) == 1 and "symlink" in problems[0]
 
-    # Symlink match: /dev/gps0 -> /dev/ttyACM0
-    assert (
-        power.ensure_gps_attached(
-            str(node),
-            wait_s=0.0,
-            query_gpsd=lambda: {"/dev/gps0"},
-            resolve_dev=lambda p: "/dev/ttyACM0" if p == "/dev/gps0" else p,
-        )
-        == []
-    )
+    # Real Unix socket, untrusted when running as root (non-root owner or 0o666)
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="gps") as short_dir:
+        sock_path = Path(short_dir) / "gpsd.sock"
+        srv = _make_unix_socket(sock_path)
+        try:
+            sock_path.chmod(0o666)
+            monkeypatch.setattr(os, "geteuid", lambda: 0)
+            problems = power.ensure_gps_attached(str(tmp_path / "1-4"), gpsd_socket=sock_path)
+            assert len(problems) == 1
+            assert (
+                "not owned by root" in problems[0] or "writable by group or other" in problems[0]
+            )
+        finally:
+            srv.close()
 
 
-def test_ensure_gps_attached_runs_gpsdctl_add_when_missing_from_gpsd(
+def test_ensure_gps_attached_runs_gpsdctl_add_directly_without_tcp(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Daybreak #68 Finding 3: no TCP 2947 query remains in power.py; once the
+    trusted Unix socket exists and tty + /dev node appear, gpsdctl add is
+    invoked directly."""
+    import stat
+    import tempfile
+
     from hammunition_devctl import power, run
 
-    sock = tmp_path / "gpsd.sock"
-    sock.write_text("")
-    monkeypatch.setattr(power, "GPSD_SOCKET", sock)
-    monkeypatch.setattr(power, "_gpsdctl_path", lambda: "/usr/sbin/gpsdctl")
+    # Confirm TCP/JSON client surface is completely removed from power.py
+    assert not hasattr(power, "_query_gpsd_devices")
+    assert not hasattr(power, "socket")
+    assert not hasattr(power, "json")
 
-    calls: list[tuple[str, ...]] = []
-    run.set_runner(lambda argv: (calls.append(tuple(argv)), run.Result(0))[1])
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="gps") as short_dir:
+        sock_path = Path(short_dir) / "gpsd.sock"
+        srv = _make_unix_socket(sock_path)
+        try:
+            dev_root = tmp_path / "dev"
+            dev_root.mkdir()
+            calls: list[tuple[str, ...]] = []
+            run.set_runner(lambda argv: (calls.append(tuple(argv)), run.Result(0))[1])
 
-    # Simulate tty appearing on the second poll (USB-serial layout)
-    node = tmp_path / "1-4"
-    polls = 0
-    now = [0.0]
+            # 1) USB-serial layout appearing on second poll
+            node = tmp_path / "1-4"
+            polls = 0
+            now = [0.0]
 
-    def fake_sleep(seconds: float) -> None:
-        now[0] += seconds
+            def fake_sleep(seconds: float) -> None:
+                now[0] += seconds
 
-    def fake_find(_: str) -> list[str]:
-        nonlocal polls
-        polls += 1
-        if polls >= 2:
-            (node / "1-4:1.0" / "ttyUSB0" / "tty" / "ttyUSB0").mkdir(parents=True, exist_ok=True)
-        return power._find_ttys(str(node))
+            def fake_find(_: str) -> list[str]:
+                nonlocal polls
+                polls += 1
+                if polls >= 2:
+                    (node / "1-4:1.0" / "ttyUSB0" / "tty" / "ttyUSB0").mkdir(
+                        parents=True, exist_ok=True
+                    )
+                    (dev_root / "ttyUSB0").write_text("")
+                return power._find_ttys(str(node))
 
-    problems = power.ensure_gps_attached(
-        str(node),
-        wait_s=1.0,
-        poll_s=0.1,
-        sleep=fake_sleep,
-        monotonic=lambda: now[0],
-        find_ttys=fake_find,
-        query_gpsd=lambda: set(),
-        resolve_dev=lambda p: p,
-    )
-    assert problems == []
-    assert calls == [("/usr/sbin/gpsdctl", "add", "/dev/ttyUSB0")]
+            problems = power.ensure_gps_attached(
+                str(node),
+                wait_s=1.0,
+                poll_s=0.1,
+                sleep=fake_sleep,
+                monotonic=lambda: now[0],
+                find_ttys=fake_find,
+                gpsd_socket=sock_path,
+                gpsdctl="/usr/sbin/gpsdctl",
+                dev_root=dev_root,
+                is_tty_node=stat.S_ISREG,
+            )
+            assert problems == []
+            assert calls == [("/usr/sbin/gpsdctl", "add", str(dev_root / "ttyUSB0"))]
+
+            # 2) Sibling interface directory layout (CDC-ACM)
+            calls.clear()
+            sib_node = tmp_path / "1-5"
+            sib_node.mkdir()
+            (tmp_path / "1-5:1.0" / "tty" / "ttyACM0").mkdir(parents=True)
+            (dev_root / "ttyACM0").write_text("")
+            problems = power.ensure_gps_attached(
+                str(sib_node),
+                wait_s=0.0,
+                gpsd_socket=sock_path,
+                gpsdctl="/usr/sbin/gpsdctl",
+                dev_root=dev_root,
+                is_tty_node=stat.S_ISREG,
+            )
+            assert problems == []
+            assert calls == [("/usr/sbin/gpsdctl", "add", str(dev_root / "ttyACM0"))]
+        finally:
+            srv.close()
 
 
-def test_ensure_gps_attached_supports_sibling_interface_dirs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_ensure_gps_attached_refuses_symlink_or_non_char_dev_node(
+    tmp_path: Path,
 ) -> None:
-    from hammunition_devctl import power, run
+    import tempfile
 
-    sock = tmp_path / "gpsd.sock"
-    sock.write_text("")
-    monkeypatch.setattr(power, "GPSD_SOCKET", sock)
-    monkeypatch.setattr(power, "_gpsdctl_path", lambda: "/usr/sbin/gpsdctl")
-    node = tmp_path / "1-4"
-    node.mkdir()
-    (tmp_path / "1-4:1.0" / "tty" / "ttyACM0").mkdir(parents=True)
+    from hammunition_devctl import power
 
-    calls: list[tuple[str, ...]] = []
-    run.set_runner(lambda argv: (calls.append(tuple(argv)), run.Result(0))[1])
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="gps") as short_dir:
+        sock_path = Path(short_dir) / "gpsd.sock"
+        srv = _make_unix_socket(sock_path)
+        try:
+            node = tmp_path / "1-4"
+            (node / "1-4:1.0" / "tty" / "ttyACM0").mkdir(parents=True)
+            dev_root = tmp_path / "dev"
+            dev_root.mkdir()
 
-    problems = power.ensure_gps_attached(
-        str(node),
-        wait_s=0.0,
-        query_gpsd=lambda: None,
-        resolve_dev=lambda p: p,
-    )
-    assert problems == []
-    assert calls == [("/usr/sbin/gpsdctl", "add", "/dev/ttyACM0")]
+            # Regular file fails default stat.S_ISCHR check
+            (dev_root / "ttyACM0").write_text("")
+            problems = power.ensure_gps_attached(
+                str(node),
+                wait_s=0.0,
+                gpsd_socket=sock_path,
+                gpsdctl="/usr/sbin/gpsdctl",
+                dev_root=dev_root,
+            )
+            assert len(problems) == 1 and "not a character device" in problems[0]
+
+            # Symlink fails lstat symlink check
+            (dev_root / "ttyACM0").unlink()
+            (dev_root / "ttyACM0").symlink_to("/etc/passwd")
+            problems = power.ensure_gps_attached(
+                str(node),
+                wait_s=0.0,
+                gpsd_socket=sock_path,
+                gpsdctl="/usr/sbin/gpsdctl",
+                dev_root=dev_root,
+            )
+            assert len(problems) == 1 and "symlink" in problems[0]
+        finally:
+            srv.close()
 
 
 def test_ensure_gps_attached_reports_missing_or_failing_gpsdctl_and_missing_tty(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import stat
+    import tempfile
+
     from hammunition_devctl import power, run
 
-    sock = tmp_path / "gpsd.sock"
-    sock.write_text("")
-    monkeypatch.setattr(power, "GPSD_SOCKET", sock)
-    node = tmp_path / "1-4"
-    node.mkdir()
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="gps") as short_dir:
+        sock_path = Path(short_dir) / "gpsd.sock"
+        srv = _make_unix_socket(sock_path)
+        try:
+            node = tmp_path / "1-4"
+            node.mkdir()
+            dev_root = tmp_path / "dev"
+            dev_root.mkdir()
 
-    # No tty appears within bounded wait
-    now = [0.0]
-    problems = power.ensure_gps_attached(
-        str(node),
-        wait_s=0.5,
-        poll_s=0.25,
-        sleep=lambda s: now.__setitem__(0, now[0] + s),
-        monotonic=lambda: now[0],
-        query_gpsd=lambda: set(),
-    )
-    assert len(problems) == 1 and "no tty appeared" in problems[0]
+            # No tty appears within bounded wait
+            now = [0.0]
+            problems = power.ensure_gps_attached(
+                str(node),
+                wait_s=0.5,
+                poll_s=0.25,
+                sleep=lambda s: now.__setitem__(0, now[0] + s),
+                monotonic=lambda: now[0],
+                gpsd_socket=sock_path,
+                dev_root=dev_root,
+                is_tty_node=stat.S_ISREG,
+            )
+            assert len(problems) == 1 and "no tty appeared" in problems[0]
 
-    # tty appears, gpsdctl missing
-    (node / "1-4:1.0" / "tty" / "ttyACM0").mkdir(parents=True)
-    monkeypatch.setattr(power, "_gpsdctl_path", lambda: None)
-    problems = power.ensure_gps_attached(
-        str(node),
-        wait_s=0.0,
-        query_gpsd=lambda: set(),
-        resolve_dev=lambda p: p,
-    )
-    assert len(problems) == 1 and "gpsdctl is not installed" in problems[0]
+            # Sysfs tty appears, /dev/<tty> never appears
+            (node / "1-4:1.0" / "tty" / "ttyACM0").mkdir(parents=True)
+            problems = power.ensure_gps_attached(
+                str(node),
+                wait_s=0.0,
+                gpsd_socket=sock_path,
+                dev_root=dev_root,
+                is_tty_node=stat.S_ISREG,
+            )
+            assert len(problems) == 1 and "did not appear" in problems[0]
 
-    # tty appears, gpsdctl fails
-    monkeypatch.setattr(power, "_gpsdctl_path", lambda: "/usr/sbin/gpsdctl")
-    run.set_runner(lambda argv: run.Result(1, "", "socket refused\n"))
-    problems = power.ensure_gps_attached(
-        str(node),
-        wait_s=0.0,
-        query_gpsd=lambda: set(),
-        resolve_dev=lambda p: p,
-    )
-    assert len(problems) == 1 and "gpsdctl add failed (socket refused)" in problems[0]
+            # /dev/<tty> appears, gpsdctl missing
+            (dev_root / "ttyACM0").write_text("")
+            monkeypatch.setattr(power, "_gpsdctl_path", lambda: None)
+            problems = power.ensure_gps_attached(
+                str(node),
+                wait_s=0.0,
+                gpsd_socket=sock_path,
+                dev_root=dev_root,
+                is_tty_node=stat.S_ISREG,
+            )
+            assert len(problems) == 1 and "gpsdctl is not installed" in problems[0]
 
-
-def test_query_gpsd_devices_parses_devices_response_and_handles_errors(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import socket
-
-    from hammunition_devctl import power
-
-    class _FakeSock:
-        def __init__(self, chunks: list[bytes]) -> None:
-            self._chunks = list(chunks)
-            self.sent: list[bytes] = []
-
-        def __enter__(self) -> _FakeSock:
-            return self
-
-        def __exit__(self, *args: object) -> None:
-            return None
-
-        def settimeout(self, timeout: float) -> None:
-            pass
-
-        def sendall(self, data: bytes) -> None:
-            self.sent.append(data)
-
-        def recv(self, size: int) -> bytes:
-            return self._chunks.pop(0) if self._chunks else b""
-
-    fake = _FakeSock(
-        [
-            b'{"class":"VERSION","release":"3.25"}\r\n',
-            b'{"class":"DEVICES","devices":[{"path":"/dev/ttyACM0"},{"path":"/dev/gps0"}]}\r\n',
-        ]
-    )
-    monkeypatch.setattr(socket, "create_connection", lambda addr, timeout=None: fake)
-    assert power._query_gpsd_devices() == {"/dev/ttyACM0", "/dev/gps0"}
-    assert fake.sent == [b"?DEVICES;\n"]
-
-    def _refuse(addr: object, timeout: object = None) -> object:
-        raise OSError("connection refused")
-
-    monkeypatch.setattr(socket, "create_connection", _refuse)
-    assert power._query_gpsd_devices() is None
+            # /dev/<tty> appears, gpsdctl fails
+            run.set_runner(lambda argv: run.Result(1, "", "socket refused\n"))
+            problems = power.ensure_gps_attached(
+                str(node),
+                wait_s=0.0,
+                gpsd_socket=sock_path,
+                gpsdctl="/usr/sbin/gpsdctl",
+                dev_root=dev_root,
+                is_tty_node=stat.S_ISREG,
+            )
+            assert len(problems) == 1 and "gpsdctl add failed (socket refused)" in problems[0]
+        finally:
+            srv.close()

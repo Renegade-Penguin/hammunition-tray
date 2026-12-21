@@ -57,6 +57,7 @@ out.nullGreyed = L.greyed(null);
 out.nullRtc = L.rtcNote(null, tr);
 out.nullGpsPark = L.gpsParkNeedsConfirm("gps-receiver", null);
 out.nullGpsParkObj = L.gpsParkNeedsConfirm({ name: "gps-receiver" }, null);
+out.nullGpsParkOther = L.gpsParkNeedsConfirm({ name: "gnss-ublox" }, null);
 out.nullGpsParkText = L.gpsParkConfirmText(null, tr);
 out.gpsParkButtons = L.gpsParkConfirmButtons(tr);
 for (const [name, row] of Object.entries(input.states)) {
@@ -135,8 +136,12 @@ class Parity(unittest.TestCase):
         self.assertEqual(self.js["nullNotes"], timelogic.notes(None))
         self.assertEqual(self.js["nullGreyed"], timelogic.greyed(None))
         self.assertEqual(self.js["nullRtc"], timelogic.rtc_note(None))
+        self.assertTrue(self.js["nullGpsPark"])
+        self.assertTrue(self.js["nullGpsParkObj"])
+        self.assertFalse(self.js["nullGpsParkOther"])
         self.assertEqual(self.js["nullGpsPark"], timelogic.gps_park_needs_confirm("gps-receiver", None))
         self.assertEqual(self.js["nullGpsParkObj"], timelogic.gps_park_needs_confirm("gps-receiver", None))
+        self.assertEqual(self.js["nullGpsParkOther"], timelogic.gps_park_needs_confirm("gnss-ublox", None))
         self.assertEqual(self.js["nullGpsParkText"], timelogic.gps_park_confirm_text(None))
         self.assertEqual(
             self.js["gpsParkButtons"],

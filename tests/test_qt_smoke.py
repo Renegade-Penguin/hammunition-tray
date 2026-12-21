@@ -818,6 +818,52 @@ class Smoke(unittest.TestCase):
         self.action(tray2, "USB GNSS receiver (1-4)").trigger()
         self.assertEqual(runner2.calls[0], (PKEXEC, [HELPER, "park", "gps-receiver@1-4"]))
 
+    def test_parking_gps_receiver_when_time_state_is_unknown_asks_first(self):
+        from hammunition_tray_qt import timelogic
+        from hammunition_tray_qt.logic import ProcResult
+        from hammunition_tray_qt.tray import Tray
+
+        for accept in (False, True):
+            with self.subTest(accept=accept):
+                asked = []
+                runner = FakeRunner()
+                runner.answers["state"] = ProcResult(
+                    started=True,
+                    stdout=json.dumps([row(name="gps-receiver", summary="USB GNSS receiver")]),
+                )
+                runner.answers["time state"] = ProcResult(started=True, code=1, stderr="boom\n")
+                tray = Tray(runner=runner, confirm=lambda text: (asked.append(text), accept)[1])
+                self.addCleanup(tray.close)
+                tray.refresh()
+                self.assertIsNone(tray.state.time_state)
+                del runner.calls[:]
+                self.action(tray, "USB GNSS receiver (1-4)").trigger()
+                self.assertEqual(asked, [timelogic.GPS_PARK_CONFIRM_UNKNOWN])
+                if accept:
+                    self.assertEqual(
+                        runner.calls[0], (PKEXEC, [HELPER, "park", "gps-receiver@1-4"])
+                    )
+                else:
+                    self.assertEqual(runner.calls, [])
+                    self.assertTrue(self.action(tray, "USB GNSS receiver (1-4)").isChecked())
+
+        # Non-GPS device with unknown time state does not ask
+        runner_other = FakeRunner()
+        runner_other.answers["state"] = ProcResult(
+            started=True,
+            stdout=json.dumps([row(name="gnss-ublox", summary="Other receiver")]),
+        )
+        runner_other.answers["time state"] = ProcResult(started=True, code=1, stderr="boom\n")
+        tray_other = Tray(
+            runner=runner_other, confirm=lambda _t: self.fail("non-gps device must not ask")
+        )
+        self.addCleanup(tray_other.close)
+        tray_other.refresh()
+        self.assertIsNone(tray_other.state.time_state)
+        del runner_other.calls[:]
+        self.action(tray_other, "Other receiver (1-4)").trigger()
+        self.assertEqual(runner_other.calls[0], (PKEXEC, [HELPER, "park", "gnss-ublox@1-4"]))
+
     def test_helper_missing_hides_the_groups(self):
         from hammunition_tray_qt.logic import ProcResult
 

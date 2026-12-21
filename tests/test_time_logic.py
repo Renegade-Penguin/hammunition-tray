@@ -350,29 +350,32 @@ class Tooltip(unittest.TestCase):
 
 
 class GpsParkConfirm(unittest.TestCase):
-    def test_needs_confirm_when_ntpsec_uses_gps(self):
+    def test_needs_confirm_when_ntpsec_uses_gps_or_time_state_unknown(self):
         self.assertTrue(timelogic.gps_park_needs_confirm("gps-receiver", t("follows-gps")))
         self.assertTrue(timelogic.gps_park_needs_confirm("gps-receiver", t("parked-gps-only")))
         self.assertTrue(timelogic.gps_park_needs_confirm("gps-receiver", t("absent-gps-only")))
+        self.assertTrue(timelogic.gps_park_needs_confirm("gps-receiver", None))
 
     def test_no_confirm_for_other_devices_or_non_gps_time(self):
         self.assertFalse(timelogic.gps_park_needs_confirm("gnss-ublox", t("follows-gps")))
+        self.assertFalse(timelogic.gps_park_needs_confirm("gnss-ublox", None))
         self.assertFalse(timelogic.gps_park_needs_confirm("gps-receiver", t("follows-network")))
         self.assertFalse(timelogic.gps_park_needs_confirm("gps-receiver", t("timesyncd")))
         self.assertFalse(
             timelogic.gps_park_needs_confirm("gps-receiver", t("ntpsec-removed-conffile-left"))
         )
-        self.assertFalse(timelogic.gps_park_needs_confirm("gps-receiver", None))
 
     def test_confirm_text_mentions_holdover_and_has_no_em_dash(self):
         gps_only = timelogic.gps_park_confirm_text(t("parked-gps-only"))
         following = timelogic.gps_park_confirm_text(t("follows-gps"))
+        unknown = timelogic.gps_park_confirm_text(None)
         self.assertIn("holdover", gps_only.lower())
         self.assertIn("gps", following.lower())
-        self.assertIn("park anyway", gps_only.lower())
-        self.assertIn("park anyway", following.lower())
-        self.assertNotIn("\u2014", gps_only)
-        self.assertNotIn("\u2014", following)
+        self.assertEqual(unknown, timelogic.GPS_PARK_CONFIRM_UNKNOWN)
+        self.assertIn("not known yet", unknown.lower())
+        for text in (gps_only, following, unknown):
+            self.assertIn("park anyway", text.lower())
+            self.assertNotIn("\u2014", text)
 
 
 if __name__ == "__main__":
