@@ -16,7 +16,7 @@ import os
 import signal
 import subprocess
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 __all__ = ["Result", "Runner", "run", "set_runner"]
@@ -280,8 +280,12 @@ def _contained(argv: Sequence[str], timeout: int, unit: str) -> Result:
     return Result(proc.returncode, out, err)
 
 
-def _real(argv: Sequence[str]) -> Result:
-    env = {**os.environ, "LC_ALL": "C", "LANG": "C"}
+def _real(argv: Sequence[str], *, env: Mapping[str, str] | None = None) -> Result:
+    effective_env = (
+        {**os.environ, "LC_ALL": "C", "LANG": "C"}
+        if env is None
+        else {"LC_ALL": "C", "LANG": "C", **env}
+    )
     try:
         done = subprocess.run(
             list(argv),
@@ -289,7 +293,7 @@ def _real(argv: Sequence[str]) -> Result:
             text=True,
             check=False,
             timeout=TIMEOUT_S,
-            env=env,
+            env=effective_env,
             stdin=subprocess.DEVNULL,
         )
     except FileNotFoundError:
@@ -310,13 +314,25 @@ def set_runner(runner: Runner | None) -> None:
     _runner = runner or _real
 
 
-def run(argv: Sequence[str], *, timeout: int | None = None, unit: str | None = None) -> Result:
+def run(
+    argv: Sequence[str],
+    *,
+    timeout: int | None = None,
+    unit: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Result:
     """Run ``argv``. ``timeout`` (seconds) and ``unit`` go together and are only
     for the one verb that waits on a long recovery: the command runs contained
     (see :func:`_contained`). A timeout with no unit is a ``ValueError``, never
-    a run in a weaker boundary. A test's fake sees the argv alone."""
+    a run in a weaker boundary. Passing ``env`` replaces the child's inherited
+    environment with an explicit allow-list (plus ``LC_ALL=C`` and ``LANG=C``)
+    and cannot be combined with ``unit``. A test's fake sees the argv alone."""
     if (timeout is None) != (unit is None):
         raise ValueError("timeout and unit go together")
+    if unit is not None and env is not None:
+        raise ValueError("env cannot be combined with unit")
     if unit is not None and timeout is not None and _runner is _real:
         return _contained(tuple(argv), timeout, unit)
+    if _runner is _real:
+        return _real(tuple(argv), env=env)
     return _runner(tuple(argv))

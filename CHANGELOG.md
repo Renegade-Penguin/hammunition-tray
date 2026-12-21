@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Helper (`hammunition-devctl`, contract 1, additive, #73): add read-only `gps state` (bounded local `gpsd` telemetry, in-memory Maidenhead `grid4`/`grid6` with zero raw `lat`/`lon` emitted, `/dev/pps*` char-device detection, and stale/absent/parked/silent states), privileged `gps recover` (refuses parked receivers without auto-waking, validates `/run/gpsd.sock` and `/dev/<tty>` via `lstat`, writes `power/control=on` if present, and re-attaches via absolute `gpsdctl remove` + `add` without reading TCP 2947), and read-only `chrony` fallback in `time state` when `chronyd` is active and `ntpsec` is not.
+
 - Fix tray, USB bus, and installer bugs (#69): keep identical serial-less USB devices at distinct sysfs paths addressable in `read_usb_bus()`, render only one Network Repair confirmation prompt at a time in the Plasma popup, track `modemResetting`/`modem_resetting` separately from `acting`, report missing polkit authentication agents on Plasma modem resets, refresh Plasma state on popup open with a reactive `nowEpoch` for midnight expiry rollovers, disclose and atomically install the modem wrapper in `install.sh` (honoring `--force-helper`) and preview it in `uninstall.sh`, and replace em dashes in Qt tray menu strings.
 - Re-pin all `git-your-ship-together` (GYST) callers to v1.43.0 (adding `pull-requests: read` to `ci` and `shell` in `ci.yml` as required by v1.43.0) and update `tests/test_release.py` to enforce strict commit-SHA pinning and one shared pin across all workflows instead of hardcoding a single GYST version (#45).
 

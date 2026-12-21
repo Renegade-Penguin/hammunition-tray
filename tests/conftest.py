@@ -34,7 +34,7 @@ def _hermetic_helper(
     A test that wants a command or a file installs its own.
     """
     try:
-        from hammunition_devctl import datafiles, linger, run
+        from hammunition_devctl import chrony, datafiles, gps, linger, run
     except ImportError:  # pragma: no cover - the unittest-only jobs have no yaml
         yield
         return
@@ -50,6 +50,10 @@ def _hermetic_helper(
     # sudo, would otherwise leak into the tests.
     monkeypatch.setattr(linger, "LINGER_RECORD", tmp_path / "absent-linger.yaml")
     monkeypatch.setattr("hammunition_devctl.devctl.LINGER_RECORD", tmp_path / "absent-linger.yaml")
+    monkeypatch.setattr(gps, "GPSD_SOCKET", tmp_path / "absent-gpsd.sock")
+    monkeypatch.setattr(gps, "DEV_DIR", tmp_path / "absent-dev")
+    monkeypatch.setattr(chrony, "CHRONYC_PATHS", ())
+    monkeypatch.setattr(chrony, "DEV_DIR", tmp_path / "absent-dev")
     for var in ("PKEXEC_UID", "SUDO_UID"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
