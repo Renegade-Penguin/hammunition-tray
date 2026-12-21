@@ -79,14 +79,9 @@ remove_helper() {
         return 0
     fi
 
-    local has_modem_wrapper=0
-    if [[ -e "${root}${wrapper}-modem" ]] && grep -qxF "${mark}" "${root}${wrapper}-modem"; then
-        has_modem_wrapper=1
-    fi
-
     echo "Removing, as root:"
     echo "  ${root}${wrapper}"
-    if [[ ${has_modem_wrapper} -eq 1 ]]; then
+    if [[ -f "${root}${wrapper}-modem" && ! -L "${root}${wrapper}-modem" ]] && grep -qxF "${mark}" "${root}${wrapper}-modem"; then
         echo "  ${root}${wrapper}-modem"
     fi
     echo "  ${root}${policy}"
@@ -100,7 +95,9 @@ remove_helper() {
         [[ ${answer} == [yY]* ]] || { echo "Helper kept."; return 0; }
     fi
 
-    if [[ ${has_modem_wrapper} -eq 1 ]]; then
+    # Recheck ownership after the prompt: another installer could have replaced
+    # the modem wrapper while confirmation was waiting.
+    if [[ -f "${root}${wrapper}-modem" && ! -L "${root}${wrapper}-modem" ]] && grep -qxF "${mark}" "${root}${wrapper}-modem"; then
         "${as_root[@]}" rm -f -- "${root}${wrapper}-modem"
     fi
     "${as_root[@]}" rm -f -- "${root}${wrapper}" "${root}${policy}"

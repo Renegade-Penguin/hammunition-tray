@@ -332,7 +332,7 @@ PlasmoidItem {
     }
 
     // Reset modem: the one fixed modem-reset wrapper, through its own uncached
-    // polkit action (com.chiefgyk3d.hammunition.devctl.modem-reset). Nothing
+    // polkit action (com.chiefgyk3d.hammunition.devctl.modem). Nothing
     // but the two paths is on the line.
     function resetModem() {
         if (acting) return;

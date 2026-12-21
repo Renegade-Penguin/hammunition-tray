@@ -9,9 +9,12 @@ prints -- not the scripts' exit status.
 from __future__ import annotations
 
 import os
+import pty
+import select
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -186,6 +189,71 @@ def test_uninstall_skips_preview_and_removal_of_foreign_modem_wrapper(root: Path
     assert done.returncode == 0, done.stderr
     assert f"{root}/{WRAPPER}-modem" not in done.stdout
     assert foreign_modem.exists()
+
+
+def test_uninstall_rechecks_modem_wrapper_ownership_after_prompt(root: Path) -> None:
+    _script("install.sh", root, "--helper-only", "--yes")
+    modem_path = root / f"{WRAPPER}-modem"
+    assert MARK in modem_path.read_text()
+
+    master_fd, slave_fd = pty.openpty()
+    env = {
+        **os.environ,
+        "HAMMUNITION_DEVCTL_ROOT": str(root),
+        "HAMMUNITION_DEVCTL_SUDO": "",
+    }
+    proc = subprocess.Popen(
+        [str(ROOT / "uninstall.sh"), "--helper-only"],
+        env=env,
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        close_fds=True,
+    )
+    os.close(slave_fd)
+    try:
+        output = bytearray()
+        deadline = time.monotonic() + 10.0
+        while b"Remove them now?" not in output:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, f"timed out waiting for prompt; got: {output.decode(errors='replace')}"
+            ready, _, _ = select.select([master_fd], [], [], remaining)
+            if ready:
+                chunk = os.read(master_fd, 4096)
+                if not chunk:
+                    break
+                output.extend(chunk)
+
+        assert f"{root}/{WRAPPER}-modem".encode() in output
+        # Simulate another installer replacing the modem wrapper while the prompt is open.
+        foreign_body = "#!/bin/sh\n# written by another installer during prompt\n"
+        modem_path.write_text(foreign_body)
+        os.write(master_fd, b"y\n")
+
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            ready, _, _ = select.select([master_fd], [], [], remaining)
+            if not ready:
+                break
+            try:
+                chunk = os.read(master_fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            output.extend(chunk)
+        assert proc.wait(timeout=10) == 0, output.decode(errors="replace")
+    finally:
+        os.close(master_fd)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+    assert not (root / WRAPPER).exists()
+    assert modem_path.exists()
+    assert modem_path.read_text() == foreign_body
 
 
 def test_uninstall_leaves_a_foreign_wrapper_and_its_policy(root: Path) -> None:
