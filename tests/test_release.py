@@ -80,7 +80,7 @@ class GystCallers(unittest.TestCase):
         refs = re.findall(
             r"^\s*(?:-\s*)?(uses:[^\n]*ChiefGyk3D/git-your-ship-together[^\n]*)$",
             text,
-            re.MULTILINE,
+            re.MULTILINE | re.IGNORECASE,
         )
         for ref in refs:
             m = self.STRICT.match(ref)
@@ -133,6 +133,31 @@ class GystCallers(unittest.TestCase):
             text = "    uses: " + GYST + "ci.yml" + bad + "\n"
             self.assertTrue(self.gyst_problems("bad.yml", text)[2], bad)
 
+    def test_non_canonical_gyst_casing_is_collected_and_rejected(self):
+        sample_sha = "82443f4b25cf573d140dcfd6e0128feebe10a41d"
+        for label, line in (
+            (
+                "lowercase owner floating ref",
+                "    uses: chiefgyk3d/git-your-ship-together/.github/workflows/bash-ci.yml@main\n",
+            ),
+            (
+                "lowercase owner with valid sha",
+                f"    uses: chiefgyk3d/git-your-ship-together/.github/workflows/bash-ci.yml@{sample_sha} # v1.43.0\n",
+            ),
+            (
+                "mixed-case repo with valid sha",
+                f"    uses: ChiefGyk3D/Git-Your-Ship-Together/.github/workflows/bash-ci.yml@{sample_sha} # v1.43.0\n",
+            ),
+            (
+                "uppercase uses key",
+                f"    USES: {GYST}bash-ci.yml@{sample_sha} # v1.43.0\n",
+            ),
+        ):
+            refs, pins, problems = self.gyst_problems("case.yml", line)
+            self.assertEqual(len(refs), 1, label)
+            self.assertEqual(pins, [], label)
+            self.assertTrue(problems, label)
+
     def test_mismatched_gyst_pins_across_workflows_are_rejected(self):
         sha_a = "82443f4b25cf573d140dcfd6e0128feebe10a41d"
         sha_b = "9d6825dd4e0e4d524fca3733f416437bbd7851e1"
@@ -170,9 +195,12 @@ class GystCallers(unittest.TestCase):
             self.assertIn("mismatched GYST pins", problems[0], label)
 
     def test_every_other_action_is_pinned_by_a_40_hex_sha(self):
-
         for text in ALL_WORKFLOWS.values():
-            for ref in re.findall(r"uses: (?!ChiefGyk3D/git-your-ship-together)\S+@(\S+)", text):
+            for ref in re.findall(
+                r"uses:\s*(?!ChiefGyk3D/git-your-ship-together)\S+@(\S+)",
+                text,
+                re.IGNORECASE,
+            ):
                 self.assertRegex(ref, r"^[0-9a-f]{40}$")
 
     def test_ci_calls_python_and_bash_ci_and_security_calls_security(self):
