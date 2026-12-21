@@ -324,7 +324,8 @@ Argv `gps state`. No pkexec. stdout, one JSON document with 16 fixed keys:
   (1.5 s), byte cap (65536 bytes), and line cap (64 lines) only when
   `/run/gpsd.sock` exists as a non-symlink Unix socket. Read-only telemetry
   never drives any privileged action.
-- `stale` is `true` when `age_seconds > 30.0` or `status == "silent"`.
+- `stale` is `true` when `age_seconds > 30.0`, when a 2D/3D fix has no valid
+  bounded timestamp (`age_seconds` is `null`), or when `status == "silent"`.
 
 ### `gps recover`
 
@@ -342,7 +343,9 @@ root it exits 2. Resolves the catalogued `gps-receiver` from the USB bus:
 - Discovers tty devices strictly under the receiver's sysfs node, validates
   `/dev/<tty>` via `lstat` (non-symlink character device), and runs
   `/usr/sbin/gpsdctl remove /dev/<tty>` (best-effort) followed by
-  `/usr/sbin/gpsdctl add /dev/<tty>`. Problems exit 1 with `unverified:` lines.
+  `/usr/sbin/gpsdctl add /dev/<tty>` with a minimal allow-list environment
+  pinning `PATH` and `GPSD_SOCKET` to the validated socket path. Problems exit
+  1 with `unverified:` lines.
 
 ### `uplink state`
 

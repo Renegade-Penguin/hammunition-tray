@@ -729,3 +729,185 @@ def test_recover_gps_refuses_out_of_root_sysfs_path(tmp_path: Path) -> None:
             gps.recover_gps(_parkable(sysfs_path="/etc/passwd", method="pci_runtime"), gpsd_socket=sock_path)
     finally:
         sock.close()
+
+
+def test_read_gps_handles_huge_400_digit_integers_without_overflow(tmp_path: Path) -> None:
+    huge = 10**400
+    assert gps.maidenhead(huge, 0.0) is None
+    assert gps.maidenhead(0.0, -huge) is None
+
+    sock_path = tmp_path / "gpsd.sock"
+    sock = _unix_sock(sock_path)
+    try:
+        fixed_now = datetime(2026, 12, 21, 20, 0, 10, tzinfo=timezone.utc)
+        snap = gps._GpsdSnapshot(
+            connected=True,
+            refused=False,
+            error=False,
+            active_devices=("/dev/ttyACM0",),
+            poll_active=1,
+            tpv={
+                "class": "TPV",
+                "mode": 3,
+                "time": "2026-12-21T20:00:08Z",
+                "lat": huge,
+                "lon": -huge,
+                "epx": huge,
+                "epy": huge,
+            },
+            sky={
+                "class": "SKY",
+                "uSat": 6,
+                "nSat": 9,
+                "hdop": huge,
+                "pdop": huge,
+            },
+        )
+        doc = gps.read_gps(
+            [_parkable()],
+            gpsd_socket=sock_path,
+            query=lambda: snap,
+            now=lambda: fixed_now,
+        )
+    finally:
+        sock.close()
+
+    assert doc["status"] == "ok"
+    assert doc["grid4"] is None and doc["grid6"] is None
+    assert doc["epx_m"] is None and doc["epy_m"] is None
+    assert doc["hdop"] is None and doc["pdop"] is None
+    # Result must serialize cleanly to JSON.
+    json.dumps(doc)
+
+
+@pytest.mark.parametrize("bad_time", [None, "not-a-timestamp", "2099-01-01T00:00:00Z"])
+def test_read_gps_missing_or_invalid_time_on_fix_marks_stale(
+    tmp_path: Path, bad_time: str | None
+) -> None:
+    sock_path = tmp_path / "gpsd.sock"
+    sock = _unix_sock(sock_path)
+    try:
+        fixed_now = datetime(2026, 12, 21, 20, 0, 10, tzinfo=timezone.utc)
+        tpv: dict[str, Any] = {
+            "class": "TPV",
+            "mode": 3,
+            "lat": _SYNTH_LAT,
+            "lon": _SYNTH_LON,
+        }
+        if bad_time is not None:
+            tpv["time"] = bad_time
+        snap = gps._GpsdSnapshot(
+            connected=True,
+            refused=False,
+            error=False,
+            active_devices=("/dev/ttyACM0",),
+            poll_active=1,
+            tpv=tpv,
+            sky=None,
+        )
+        doc = gps.read_gps(
+            [_parkable()],
+            gpsd_socket=sock_path,
+            query=lambda: snap,
+            now=lambda: fixed_now,
+        )
+    finally:
+        sock.close()
+
+    assert doc["fix_mode"] == "3d"
+    assert doc["age_seconds"] is None
+    assert doc["stale"] is True
+
+
+def test_read_gps_truncated_stream_after_valid_tpv_fails_closed(tmp_path: Path) -> None:
+    valid_tpv = (
+        json.dumps(
+            {
+                "class": "TPV",
+                "mode": 3,
+                "time": "2026-12-21T20:00:08Z",
+                "lat": _SYNTH_LAT,
+                "lon": _SYNTH_LON,
+            }
+        ).encode()
+        + b"\n"
+    )
+    sock_path = tmp_path / "gpsd.sock"
+    sock = _unix_sock(sock_path)
+    try:
+        # Case 1: valid TPV followed by byte-cap overflow.
+        port1, t1 = _serve_once([valid_tpv, b"x" * 2048])
+        doc1 = gps.read_gps(
+            [_parkable()],
+            gpsd_socket=sock_path,
+            query=lambda: gps._query_gpsd(
+                host="127.0.0.1", port=port1, timeout_s=1.0, max_bytes=1024, max_lines=16
+            ),
+        )
+        t1.join(timeout=2.0)
+        assert doc1["status"] == "error"
+        assert doc1["grid4"] is None and doc1["grid6"] is None
+
+        # Case 2: valid TPV followed by line-cap overflow without SKY/POLL.
+        port2, t2 = _serve_once([valid_tpv] + [b'{"class":"VERSION"}\n' for _ in range(10)])
+        doc2 = gps.read_gps(
+            [_parkable()],
+            gpsd_socket=sock_path,
+            query=lambda: gps._query_gpsd(
+                host="127.0.0.1", port=port2, timeout_s=1.0, max_bytes=65536, max_lines=5
+            ),
+        )
+        t2.join(timeout=2.0)
+        assert doc2["status"] == "error"
+        assert doc2["grid4"] is None and doc2["grid6"] is None
+    finally:
+        sock.close()
+
+
+def test_recover_gps_pins_clean_env_and_gpsd_socket_against_inherited_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hammunition_devctl import run as run_mod
+
+    node = _make_usb_node(tmp_path, "1-4", tty="ttyACM0", pm="auto")
+    monkeypatch.setattr(power, "ALLOWED_ROOTS", (*power.ALLOWED_ROOTS, str(tmp_path)))
+
+    dev_dir = tmp_path / "dev"
+    dev_dir.mkdir()
+    (dev_dir / "ttyACM0").write_text("")
+
+    sock_path = tmp_path / "gpsd.sock"
+    sock = _unix_sock(sock_path)
+
+    log_file = tmp_path / "gpsdctl.log"
+    fake_gpsdctl = tmp_path / "gpsdctl"
+    fake_gpsdctl.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s|%s|%s|%s|%s|%s\\n" "$1" "$2" "$GPSD_SOCKET" "$PATH" "$LC_ALL" "$UNTRUSTED_ENV" >> "{log_file}"\n'
+        "exit 0\n"
+    )
+    fake_gpsdctl.chmod(0o755)
+
+    monkeypatch.setenv("GPSD_SOCKET", "/tmp/evil.sock")
+    monkeypatch.setenv("UNTRUSTED_ENV", "leaked")
+    set_runner(None)
+    try:
+        probs = gps.recover_gps(
+            _parkable(sysfs_path=str(node)),
+            gpsd_socket=sock_path,
+            dev_dir=dev_dir,
+            gpsdctl=str(fake_gpsdctl),
+            is_tty_node=stat.S_ISREG,
+        )
+    finally:
+        sock.close()
+
+    assert probs == []
+    recorded = log_file.read_text().splitlines()
+    assert recorded == [
+        f"remove|{dev_dir / 'ttyACM0'}|{sock_path}|/usr/sbin:/usr/bin:/sbin:/bin|C|",
+        f"add|{dev_dir / 'ttyACM0'}|{sock_path}|/usr/sbin:/usr/bin:/sbin:/bin|C|",
+    ]
+    # Combining env with unit fails closed with ValueError.
+    with pytest.raises(ValueError, match="env cannot be combined with unit"):
+        run_mod.run(("/bin/true",), timeout=5, unit="test-unit", env={"PATH": "/bin"})

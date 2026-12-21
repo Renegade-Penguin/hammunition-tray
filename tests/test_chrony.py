@@ -223,6 +223,61 @@ def test_read_chrony_time_returns_none_when_inactive_or_missing(tmp_path: Path) 
     assert chrony.read_chrony_time([], chronyc="") is None
 
 
+def test_read_chrony_time_fails_closed_when_sources_fails_even_if_tracking_says_gps(
+    tmp_path: Path,
+) -> None:
+    chronyc_bin = _fake_chronyc(tmp_path)
+    tracking_csv = (
+        "47505300,GPS,2,1766347200.0,0.001000,0.0,0.0,0.0,0.0,0.0,0.01,0.02,64.0,Normal\n"
+    )
+
+    def fake_run(argv: Any) -> Result:
+        cmd = tuple(argv)
+        if cmd == (SYSTEMCTL, "is-active", "chrony.service"):
+            return Result(0, "active\n")
+        if cmd == (chronyc_bin, "-c", "tracking"):
+            return Result(0, tracking_csv)
+        if cmd == (chronyc_bin, "-c", "sources"):
+            return Result(1, "", "506 Cannot talk to daemon\n")
+        raise AssertionError(f"unexpected command: {cmd!r}")
+
+    set_runner(fake_run)
+    doc = chrony.read_chrony_time([], dev_dir=tmp_path / "no-dev", chronyc=chronyc_bin)
+    assert doc is not None
+    assert doc["following"] == "unknown"
+    assert doc["last_source"] is None
+    assert doc["offset_ms"] is None
+    assert doc["grants"] is False
+    problems = doc["problems"]
+    assert isinstance(problems, list)
+    assert any("chronyc sources failed" in p for p in problems)
+
+
+def test_read_chrony_time_overflowing_offset_stays_none(tmp_path: Path) -> None:
+    chronyc_bin = _fake_chronyc(tmp_path)
+    tracking_csv = (
+        "47505300,GPS,0,1766347200.0,1e308,0.0,0.0,0.0,0.0,0.0,0.0,0.0,16.0,Normal\n"
+    )
+    sources_csv = "#,*,GPS,0,4,377,8,0.0,0.0,0.0\n"
+
+    def fake_run(argv: Any) -> Result:
+        cmd = tuple(argv)
+        if cmd == (SYSTEMCTL, "is-active", "chrony.service"):
+            return Result(0, "active\n")
+        if cmd == (chronyc_bin, "-c", "tracking"):
+            return Result(0, tracking_csv)
+        if cmd == (chronyc_bin, "-c", "sources"):
+            return Result(0, sources_csv)
+        raise AssertionError(f"unexpected command: {cmd!r}")
+
+    set_runner(fake_run)
+    doc = chrony.read_chrony_time([], dev_dir=tmp_path / "no-dev", chronyc=chronyc_bin)
+    assert doc is not None
+    assert doc["following"] == "gps"
+    assert doc["offset_ms"] is None
+    json.dumps(doc)
+
+
 def test_read_chrony_time_handles_malformed_csv_and_chronyc_errors(tmp_path: Path) -> None:
     chronyc_bin = _fake_chronyc(tmp_path)
 

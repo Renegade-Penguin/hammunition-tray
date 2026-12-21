@@ -77,7 +77,7 @@ def _gps_from(found: Sequence[power.Parkable]) -> str:
 def _parse_finite_float(raw: str) -> float | None:
     try:
         val = float(raw.strip())
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
     return val if math.isfinite(val) else None
 
@@ -121,8 +121,8 @@ _SYNCED_LEAP = frozenset({"normal", "insert second", "delete second", "insert le
 _UNSYNCED_LEAP = frozenset({"not synchronised", "not synchronized", "unsynchronised", "unsynchronized"})
 
 
-def _parse_tracking(stdout: str) -> tuple[str, float | None, float | None, bool] | None:
-    """Parse ``chronyc -c tracking`` into ``(ref_name, ref_time_s, offset_s, unsynced)``."""
+def _parse_tracking(stdout: str) -> tuple[float | None, float | None, bool] | None:
+    """Parse ``chronyc -c tracking`` into ``(ref_time_s, offset_s, unsynced)``."""
     for raw_line in stdout.splitlines()[:8]:
         if not raw_line.strip() or len(raw_line) > _MAX_LINE_LEN:
             continue
@@ -132,7 +132,6 @@ def _parse_tracking(stdout: str) -> tuple[str, float | None, float | None, bool]
             return None
         if len(row) < 14:
             return None
-        ref_name = row[1].strip()
         ref_time_s = _parse_finite_float(row[3])
         offset_s = _parse_finite_float(row[4])
         leap = row[13].strip().lower()
@@ -142,7 +141,7 @@ def _parse_tracking(stdout: str) -> tuple[str, float | None, float | None, bool]
             unsynced = False
         else:
             return None
-        return ref_name, ref_time_s, offset_s, unsynced
+        return ref_time_s, offset_s, unsynced
     return None
 
 
@@ -203,7 +202,7 @@ def read_chrony_time(
     holdover_seconds: int | None = None
 
     if parsed_tracking is not None:
-        ref_name, ref_time_s, offset_s, unsynced = parsed_tracking
+        ref_time_s, offset_s, unsynced = parsed_tracking
         if ref_time_s is not None and 0.0 < ref_time_s <= _MAX_EPOCH_S:
             last_sync = datetime.fromtimestamp(ref_time_s, tz=timezone.utc).isoformat()
         if unsynced or (sources_res.ok and selected is None):
@@ -213,7 +212,9 @@ def read_chrony_time(
                 if math.isfinite(delta) and delta >= 0.0:
                     holdover_seconds = int(delta)
         else:
-            if selected is not None:
+            # Fail closed: never infer GPS vs network from tracking ref_name
+            # alone when chronyc sources did not confirm the source mode (# vs ^/=).
+            if sources_res.ok and selected is not None:
                 sel_mode, sel_name = selected
                 if sel_mode == "#" and _is_gps_refclock(sel_name):
                     following = "gps"
@@ -223,14 +224,10 @@ def read_chrony_time(
                     last_source = "network"
                 else:
                     following = "unknown"
-            elif _is_gps_refclock(ref_name):
-                following = "gps"
-                last_source = _sanitize_refclock(ref_name)
-            elif ref_name and ref_name != "0.0.0.0":
-                following = "network"
-                last_source = "network"
             if following in ("gps", "network") and offset_s is not None:
-                offset_ms = round(offset_s * 1000.0, 3)
+                scaled = offset_s * 1000.0
+                if math.isfinite(scaled):
+                    offset_ms = round(scaled, 3)
 
     return {
         "mode": "auto",

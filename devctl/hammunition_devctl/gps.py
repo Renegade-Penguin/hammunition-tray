@@ -90,8 +90,11 @@ def maidenhead(lat: float, lon: float) -> tuple[str, str] | None:
         return None
     if not isinstance(lat, (int, float)) or not isinstance(lon, (int, float)):
         return None
-    lat_f = float(lat)
-    lon_f = float(lon)
+    try:
+        lat_f = float(lat)
+        lon_f = float(lon)
+    except (TypeError, ValueError, OverflowError):
+        return None
     if not (math.isfinite(lat_f) and math.isfinite(lon_f)):
         return None
     if lat_f < -90.0 or lat_f > 90.0 or lon_f < -180.0 or lon_f > 180.0:
@@ -144,7 +147,10 @@ def _strict_int(value: object, *, min_value: int = 0, max_value: int | None = No
 def _strict_float(value: object, *, min_value: float | None = None) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    num = float(value)
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
     if not math.isfinite(num):
         return None
     if min_value is not None and num < min_value:
@@ -331,14 +337,15 @@ def _parse_gpsd_lines(
                     if isinstance(item, dict):
                         sky = item
 
-    # Fail closed if the stream overflowed bounds or emitted only malformed lines.
-    if truncated and tpv is None and sky is None:
+    # Fail closed if the stream overflowed byte or line bounds, even if an
+    # earlier TPV/SKY object was seen before truncation.
+    if truncated:
         return _GpsdSnapshot(
             connected=True,
             refused=False,
             error=True,
-            active_devices=tuple(active_devices),
-            poll_active=poll_active,
+            active_devices=(),
+            poll_active=0,
             tpv=None,
             sky=None,
         )
@@ -448,9 +455,10 @@ def _query_gpsd(
                         seen_tpv = True
                     elif b'"class":"SKY"' in line or b'"class": "SKY"' in line:
                         seen_sky = True
+                    if seen_poll or (seen_tpv and seen_sky):
+                        break
                     if len(lines) >= max_lines:
-                        if buf or not (seen_poll or (seen_tpv and seen_sky)):
-                            truncated = True
+                        truncated = True
                         break
                 if seen_poll or (seen_tpv and seen_sky):
                     break
@@ -643,7 +651,12 @@ def read_gps(
             if math.isfinite(delta) and delta >= -_MAX_FUTURE_SKEW_S:
                 age_seconds = round(max(0.0, delta), 1)
 
-    stale = age_seconds is not None and age_seconds > STALE_AFTER_S
+    # Fail closed on freshness: a 2D/3D fix whose timestamp is missing,
+    # invalid, or outside skew bounds has unknown age and is treated as stale.
+    if fix_mode in ("2d", "3d"):
+        stale = age_seconds is None or age_seconds > STALE_AFTER_S
+    else:
+        stale = age_seconds is not None and age_seconds > STALE_AFTER_S
 
     return {
         "status": status,
@@ -823,6 +836,14 @@ def recover_gps(
         return ["gpsdctl is not installed (/usr/sbin/gpsdctl or /sbin/gpsdctl)"]
 
     dev_root = DEV_DIR if dev_dir is None else dev_dir
+    # Pin a minimal allow-list environment including GPSD_SOCKET so an
+    # inherited GPSD_SOCKET cannot redirect gpsdctl away from the checked path.
+    gpsdctl_env = {
+        "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+        "LC_ALL": "C",
+        "LANG": "C",
+        "GPSD_SOCKET": str(sock_path),
+    }
     problems: list[str] = []
     for tty_name in ttys:
         dev_path, dev_problem = _check_dev_tty(dev_root, tty_name, is_tty_node=is_tty_node)
@@ -830,8 +851,8 @@ def recover_gps(
             problems.append(dev_problem or f"invalid tty {tty_name!r}")
             continue
         # Best-effort remove before add so stale gpsd state is cleared cleanly.
-        run.run((gpsdctl_bin, "remove", dev_path))
-        added = run.run((gpsdctl_bin, "add", dev_path))
+        run.run((gpsdctl_bin, "remove", dev_path), env=gpsdctl_env)
+        added = run.run((gpsdctl_bin, "add", dev_path), env=gpsdctl_env)
         if not added.ok:
             detail = _clean_text(added.stderr) or f"exit {added.returncode}"
             problems.append(f"gpsdctl add {dev_path} failed: {detail}")
