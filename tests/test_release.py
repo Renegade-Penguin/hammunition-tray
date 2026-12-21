@@ -50,7 +50,6 @@ if __name__ == "__main__":
 
 
 GYST = "ChiefGyk3D/git-your-ship-together/.github/workflows/"
-GYST_SHA = "9d6825dd4e0e4d524fca3733f416437bbd7851e1"  # v1.31.0's commit, not its tag object
 
 RELEASE = (ROOT / ".github/workflows/release.yml").read_text()
 CI = (ROOT / ".github/workflows/ci.yml").read_text()
@@ -66,34 +65,109 @@ def release_inputs():
 
 
 class GystCallers(unittest.TestCase):
-    """CI, release and security are GYST's reusable workflows, pinned by the
-    commit (an annotated tag's own sha is a tag object, not a commit)."""
+    """CI, release, security and project-sync are GYST's reusable workflows,
+    pinned by commit SHA with a matching # vX.Y.Z comment and kept on one
+    shared pin across every workflow."""
 
     STRICT = re.compile(
-        r"^uses: " + re.escape(GYST) + r"[a-z-]+\.yml@" + GYST_SHA + r" # v1\.31\.0$"
+        r"^uses: " + re.escape(GYST) + r"[a-z-]+\.yml@([0-9a-f]{40}) # (v\d+\.\d+\.\d+)$"
     )
 
     def gyst_problems(self, name, text):
-        """Every `uses:` line naming GYST, in any form, that is not the strict pinned form."""
+        """Collect every GYST `uses:` line loosely and validate each strictly."""
         problems = []
-        refs = re.findall(r"uses:\s*ChiefGyk3D/git-your-ship-together/\S+.*", text)
+        pins = []
+        refs = re.findall(
+            r"^\s*(?:-\s*)?(uses:[^\n]*ChiefGyk3D/git-your-ship-together[^\n]*)$",
+            text,
+            re.MULTILINE,
+        )
         for ref in refs:
-            if not self.STRICT.match(ref):
+            m = self.STRICT.match(ref)
+            if not m:
                 problems.append(f"{name}: {ref!r}")
-        return refs, problems
+            else:
+                pins.append((name, m.group(1), m.group(2)))
+        return refs, pins, problems
+
+    def check_workflow_pins(self, workflows):
+        """Require strict pinning on every GYST caller and one shared (sha, version) pin."""
+        all_problems = []
+        all_pins = []
+        for name, text in sorted(workflows.items()):
+            _, pins, problems = self.gyst_problems(name, text)
+            all_problems.extend(problems)
+            all_pins.extend(pins)
+        unique_pins = {(sha, ver) for _, sha, ver in all_pins}
+        if len(unique_pins) > 1:
+            detail = ", ".join(f"{name}={sha} ({ver})" for name, sha, ver in all_pins)
+            all_problems.append(f"mismatched GYST pins across workflows: {detail}")
+        return all_pins, all_problems
 
     def test_every_gyst_call_is_pinned_by_commit_with_the_version_comment(self):
-        for name, text in ALL_WORKFLOWS.items():
-            _, problems = self.gyst_problems(name, text)
-            self.assertEqual(problems, [])
-        for name in ("ci.yml", "release.yml", "security.yml"):
-            refs, _ = self.gyst_problems(name, ALL_WORKFLOWS[name])
-            self.assertTrue([r for r in refs if self.STRICT.match(r)], name)
+        all_pins, problems = self.check_workflow_pins(ALL_WORKFLOWS)
+        self.assertEqual(problems, [])
+        self.assertTrue(all_pins)
+        for name in ("ci.yml", "release.yml", "security.yml", "project-sync.yml"):
+            _, pins, _ = self.gyst_problems(name, ALL_WORKFLOWS[name])
+            self.assertTrue(pins, name)
 
     def test_the_gyst_pin_check_rejects_a_floating_reference(self):
-        for bad in ("@main", "@v1.31.0", "@" + GYST_SHA, "@" + GYST_SHA + "  # v1.31.0", "@" + GYST_SHA + " # v1.14.0", "@7501cb3fa19d83d0e0a131cb040e7c4da32a9504 # v1.28.0"):
+        sample_sha = "82443f4b25cf573d140dcfd6e0128feebe10a41d"
+        good_text = f"    uses: {GYST}ci.yml@{sample_sha} # v1.43.0\n"
+        _, good_pins, good_problems = self.gyst_problems("good.yml", good_text)
+        self.assertEqual(good_problems, [])
+        self.assertEqual(good_pins, [("good.yml", sample_sha, "v1.43.0")])
+
+        for bad in (
+            "@main",
+            "@v1.43.0",
+            "@" + sample_sha,
+            "@" + sample_sha + "  # v1.43.0",
+            "@" + sample_sha + " # v1.43.0 ",
+            "@" + sample_sha + " # 1.43.0",
+            "@" + sample_sha + " # v1.43",
+            "@" + sample_sha[:-1] + " # v1.43.0",
+            "@" + sample_sha.upper() + " # v1.43.0",
+        ):
             text = "    uses: " + GYST + "ci.yml" + bad + "\n"
-            self.assertTrue(self.gyst_problems("bad.yml", text)[1], bad)
+            self.assertTrue(self.gyst_problems("bad.yml", text)[2], bad)
+
+    def test_mismatched_gyst_pins_across_workflows_are_rejected(self):
+        sha_a = "82443f4b25cf573d140dcfd6e0128feebe10a41d"
+        sha_b = "9d6825dd4e0e4d524fca3733f416437bbd7851e1"
+        matched = {
+            "ci.yml": f"    uses: {GYST}python-ci.yml@{sha_a} # v1.43.0\n",
+            "security.yml": f"    uses: {GYST}security.yml@{sha_a} # v1.43.0\n",
+        }
+        self.assertEqual(self.check_workflow_pins(matched)[1], [])
+
+        for label, workflows in (
+            (
+                "different sha and version",
+                {
+                    "ci.yml": f"    uses: {GYST}python-ci.yml@{sha_a} # v1.43.0\n",
+                    "security.yml": f"    uses: {GYST}security.yml@{sha_b} # v1.31.0\n",
+                },
+            ),
+            (
+                "same sha different version comment",
+                {
+                    "ci.yml": f"    uses: {GYST}python-ci.yml@{sha_a} # v1.43.0\n",
+                    "security.yml": f"    uses: {GYST}security.yml@{sha_a} # v1.42.0\n",
+                },
+            ),
+            (
+                "different sha same version comment",
+                {
+                    "ci.yml": f"    uses: {GYST}python-ci.yml@{sha_a} # v1.43.0\n",
+                    "security.yml": f"    uses: {GYST}security.yml@{sha_b} # v1.43.0\n",
+                },
+            ),
+        ):
+            _, problems = self.check_workflow_pins(workflows)
+            self.assertTrue(problems, label)
+            self.assertIn("mismatched GYST pins", problems[0], label)
 
     def test_every_other_action_is_pinned_by_a_40_hex_sha(self):
 
