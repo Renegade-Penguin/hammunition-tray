@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-- Fix GPS wakeup reliability (#68): remove kept-parked udev rules and reload udev under the rules-directory lock before re-authorizing on wake (failing closed on error), restore `power/control=on` on USB wake so runtime PM does not autosuspend a GNSS receiver before `gpsd` opens it, verify tty re-enumeration and invoke `gpsdctl add` directly when a trusted `/run/gpsd.sock` is present, harden root kept-rules reads and absolute-path `udevadm` reloads, and ask for confirmation in both the Plasma applet and Qt tray before parking `gps-receiver` while `ntpsec` relies on GPS time or time state is not yet known.
+- Fix GPS wakeup reliability (#68): remove kept-parked udev rules and reload udev under the rules-directory lock before re-authorizing on wake (rolling back the kept rules file and failing closed if reload fails), restore `power/control=on` on USB wake so runtime PM does not autosuspend a GNSS receiver before `gpsd` opens it, verify tty re-enumeration and invoke `gpsdctl add` directly when a trusted `/run/gpsd.sock` is present, harden root kept-rules reads and absolute-path `udevadm` reloads, and ask for confirmation in both the Plasma applet and Qt tray before parking `gps-receiver` while `ntpsec` relies on GPS time or time state is not yet known.
 
 - Qt tray: the Modem group (#55), as in the Plasma applet: the state, a **Reset modem** item that runs `pkexec HELPER modem reset` (the one fixed command, no argument), and the outcome. The wording is shared with the applet and a parity test holds the two equal.
 

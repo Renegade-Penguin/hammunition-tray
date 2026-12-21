@@ -737,22 +737,138 @@ def test_park_until_reboot_of_a_kept_device_removes_its_entry(sysfs_root: Path) 
 def test_a_failed_reload_after_a_removal_says_the_old_rule_still_applies(
     sysfs_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Final review finding 8 + Daybreak #68 F1: after a removal udev still
-    holds the old rule, so "applies from the next boot" is the wrong way round,
-    and wake fails closed without writing authorized=1."""
+    """Final review finding 8: after a removal on park --until-reboot udev
+    still holds the old rule, so "applies from the next boot" is the wrong way
+    round."""
     from hammunition_devctl import power
 
     p = _node(sysfs_root)
     assert execute(plan_park(p)) == []
+    (Path(p.sysfs_path) / "authorized").write_text("1\n")
     monkeypatch.setattr(power, "_reload_udev", lambda: "udevadm: not found")
-    problems = execute(plan_wake(p))
+    problems = execute(plan_park(p, keep=False))
     assert read_kept() == []
-    assert (Path(p.sysfs_path) / "authorized").read_text().strip() == "0"
-    assert (Path(p.sysfs_path) / "power" / "control").read_text().strip() == "auto"
     assert problems == [
         "udev did not reload its rules (udevadm: not found); the removed entry "
         "still applies to a replug until udev reloads or the machine reboots"
     ]
+
+
+def test_wake_retrying_after_failed_udev_reload_restores_rule_and_reloads_before_writing_authorized(
+    sysfs_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Daybreak #68 R2-F1: if udev reload fails on wake, execute() rolls back
+    66-hammunition-kept.rules and leaves authorized=0 so a subsequent wake retry
+    sees the rule, removes it, and reloads udev before writing authorized=1."""
+    from hammunition_devctl import power
+
+    p = _node(sysfs_root)
+    assert execute(plan_park(p)) == []
+    auth_path = Path(p.sysfs_path) / "authorized"
+    power_path = Path(p.sysfs_path) / "power" / "control"
+    assert read_kept() == [kept_entry(p)]
+    assert auth_path.read_text().strip() == "0"
+    assert power_path.read_text().strip() == "auto"
+
+    # Attempt 1: udev reload fails -> rule rolled back on disk, sysfs untouched
+    monkeypatch.setattr(power, "_reload_udev", lambda: "udevadm: busy")
+    problems = execute(plan_wake(p))
+    assert len(problems) == 1
+    assert "udevadm: busy" in problems[0]
+    assert "restored" in problems[0]
+    assert read_kept() == [kept_entry(p)], "kept rule must be restored on disk after failed reload"
+    assert auth_path.read_text().strip() == "0"
+    assert power_path.read_text().strip() == "auto"
+
+    # Attempt 2: udev reload succeeds -> rule removed & reloaded BEFORE authorized=1
+    events: list[str] = []
+    real_write_text = Path.write_text
+
+    def tracking_reload() -> str | None:
+        assert not _kept_path().exists(), "kept rule must be deleted before udev reloads on retry"
+        assert auth_path.read_text().strip() == "0", "authorized must still be 0 during reload"
+        events.append("reload_udev")
+        return None
+
+    def tracking_write(self: Path, data: str, *args: Any, **kwargs: Any) -> int:
+        if self == auth_path:
+            events.append(f"write:authorized={data}")
+        elif self == power_path:
+            events.append(f"write:power/control={data}")
+        return real_write_text(self, data, *args, **kwargs)
+
+    monkeypatch.setattr(power, "_reload_udev", tracking_reload)
+    monkeypatch.setattr(Path, "write_text", tracking_write)
+
+    assert execute(plan_wake(p)) == []
+    assert read_kept() == []
+    assert events == ["reload_udev", "write:authorized=1", "write:power/control=on"]
+    assert auth_path.read_text().strip() == "1"
+    assert power_path.read_text().strip() == "on"
+
+
+def test_wake_with_entry_already_absent_still_reloads_udev_and_fails_closed(
+    sysfs_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Daybreak #68 R2-F1 defense-in-depth: even if the kept file is already
+    absent on disk (for example after a crash or failed rollback), wake still
+    reloads udev and fails closed without writing authorized=1 if reload fails."""
+    from hammunition_devctl import power
+
+    p = _node(sysfs_root)
+    assert execute(plan_park(p, keep=False)) == []
+    assert not _kept_path().exists()
+    auth_path = Path(p.sysfs_path) / "authorized"
+    power_path = Path(p.sysfs_path) / "power" / "control"
+    assert auth_path.read_text().strip() == "0"
+
+    reloads = 0
+
+    def failing_reload() -> str | None:
+        nonlocal reloads
+        reloads += 1
+        return "udev daemon down"
+
+    monkeypatch.setattr(power, "_reload_udev", failing_reload)
+    problems = execute(plan_wake(p))
+    assert reloads == 1
+    assert len(problems) == 1 and "udev daemon down" in problems[0]
+    assert auth_path.read_text().strip() == "0"
+    assert power_path.read_text().strip() == "auto"
+
+
+def test_wake_reports_both_reload_and_rollback_errors_without_writing_sysfs(
+    sysfs_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Daybreak #68 R2-F1: if rolling back 66-hammunition-kept.rules raises
+    OSError after a failed udev reload, both errors are surfaced and sysfs is
+    not written."""
+    from hammunition_devctl import power
+
+    p = _node(sysfs_root)
+    assert execute(plan_park(p)) == []
+    auth_path = Path(p.sysfs_path) / "authorized"
+    power_path = Path(p.sysfs_path) / "power" / "control"
+
+    monkeypatch.setattr(power, "_reload_udev", lambda: "udev reload refused")
+    real_write_kept = power._write_kept
+    write_calls = 0
+
+    def fail_on_rollback(entries: list[Any]) -> None:
+        nonlocal write_calls
+        write_calls += 1
+        if write_calls == 2:
+            raise OSError("disk full")
+        real_write_kept(entries)
+
+    monkeypatch.setattr(power, "_write_kept", fail_on_rollback)
+    problems = execute(plan_wake(p))
+    assert len(problems) == 1
+    assert "udev reload refused" in problems[0]
+    assert "failed to restore" in problems[0]
+    assert "disk full" in problems[0]
+    assert auth_path.read_text().strip() == "0"
+    assert power_path.read_text().strip() == "auto"
 
 
 def test_wake_fails_closed_without_writing_sysfs_when_kept_removal_or_reload_fails(

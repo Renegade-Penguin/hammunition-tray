@@ -675,33 +675,63 @@ def _apply_kept(plan: PowerPlan, *, locked: bool = False) -> list[str]:
     assert who is not None
     try:
         with contextlib.nullcontext() if locked else _kept_lock():
-            current = read_kept()
-            wanted = [e for e in current if not (plan.forget and e.same_device(plan.forget))]
-            if plan.keep and not any(e.same_device(plan.keep) for e in wanted):
-                wanted.append(plan.keep)
-            if wanted == current:
+            try:
+                current = read_kept()
+                wanted = [e for e in current if not (plan.forget and e.same_device(plan.forget))]
+                if plan.keep and not any(e.same_device(plan.keep) for e in wanted):
+                    wanted.append(plan.keep)
+                changed = wanted != current
+                if changed:
+                    _write_kept(wanted)
+                    after = read_kept()
+                else:
+                    after = current
+            except (OSError, PowerError) as exc:
+                if plan.keep:
+                    return [f"{who.name} is parked now but will not stay parked: {exc}"]
+                return [f"{who.name}'s kept entry could not be removed: {exc}"]
+            if changed:
+                if plan.keep and not any(e.same_device(plan.keep) for e in after):
+                    return [
+                        f"{who.name} is parked now but will not stay parked: the entry did not read back"
+                    ]
+                if plan.forget and any(e.same_device(plan.forget) for e in after):
+                    return [f"{who.name}'s kept entry is still in {KEPT_RULES} after removing it"]
+            elif not (plan.restore and plan.forget is not None):
                 return []
-            _write_kept(wanted)
-            after = read_kept()
+            reason = _reload_udev()
+            if reason is not None:
+                if plan.keep:
+                    return [
+                        f"udev did not reload its rules ({reason}); the entry applies from the next boot"
+                    ]
+                if plan.restore:
+                    if not changed:
+                        return [
+                            f"udev did not reload its rules ({reason}); any previously removed "
+                            f"entry may still apply to a replug until udev reloads or the machine reboots"
+                        ]
+                    try:
+                        _write_kept(current)
+                    except (OSError, PowerError) as rb_exc:
+                        return [
+                            f"udev did not reload its rules ({reason}); the removed entry still "
+                            f"applies to a replug until udev reloads or the machine reboots; "
+                            f"failed to restore {KEPT_RULES} ({rb_exc})"
+                        ]
+                    return [
+                        f"udev did not reload its rules ({reason}); restored {KEPT_RULES} so "
+                        f"retrying wake will re-attempt removal and reload"
+                    ]
+                return [
+                    f"udev did not reload its rules ({reason}); the removed entry still applies "
+                    f"to a replug until udev reloads or the machine reboots"
+                ]
+            return []
     except (OSError, PowerError) as exc:
         if plan.keep:
             return [f"{who.name} is parked now but will not stay parked: {exc}"]
         return [f"{who.name}'s kept entry could not be removed: {exc}"]
-    if plan.keep and not any(e.same_device(plan.keep) for e in after):
-        return [f"{who.name} is parked now but will not stay parked: the entry did not read back"]
-    if plan.forget and any(e.same_device(plan.forget) for e in after):
-        return [f"{who.name}'s kept entry is still in {KEPT_RULES} after removing it"]
-    reason = _reload_udev()
-    if reason is not None:
-        if plan.keep:
-            return [
-                f"udev did not reload its rules ({reason}); the entry applies from the next boot"
-            ]
-        return [
-            f"udev did not reload its rules ({reason}); the removed entry still applies "
-            f"to a replug until udev reloads or the machine reboots"
-        ]
-    return []
 
 
 def execute(plan: PowerPlan) -> list[str]:
