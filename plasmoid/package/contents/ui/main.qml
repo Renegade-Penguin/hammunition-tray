@@ -45,6 +45,10 @@ PlasmoidItem {
     property string actionError: ""
     property bool acting: false
 
+    // A device waiting for a yes before parking (null when no question is
+    // open): parking gps-receiver while ntpsec relies on GPS time asks first.
+    property var gpsParkConfirming: null
+
     // Parsed `devctl time state`: one object, or null until the first poll
     // (Hammunition D-058). Read without pkexec, like the device list. The
     // rules and every sentence are in timelogic.js, shared word for word
@@ -260,10 +264,29 @@ PlasmoidItem {
 
     function act(device, park) {
         if (acting) return;
+        if (park && TimeLogic.gpsParkNeedsConfirm(device, timeState)) {
+            gpsParkConfirming = device;
+            return;
+        }
+        gpsParkConfirming = null;
         acting = true;
         lastError = "";
         actionError = "";
         exec.run("/usr/bin/pkexec " + helper + " " + (park ? "park " : "wake ") + target(device));
+    }
+
+    function confirmGpsPark() {
+        const device = gpsParkConfirming;
+        gpsParkConfirming = null;
+        if (acting || device === null) return;
+        acting = true;
+        lastError = "";
+        actionError = "";
+        exec.run("/usr/bin/pkexec " + helper + " park " + target(device));
+    }
+
+    function cancelGpsPark() {
+        gpsParkConfirming = null;
     }
 
     // An unplugged kept device has nothing to wake, but the same "wake"

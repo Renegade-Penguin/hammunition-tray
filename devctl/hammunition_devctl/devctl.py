@@ -58,6 +58,7 @@ from hammunition_devctl.power import (
     KeptEntry,
     Parkable,
     PowerError,
+    ensure_gps_attached,
     execute,
     kept_entry,
     parkable,
@@ -193,6 +194,7 @@ def _do(verb: str, name: str, *, keep: bool = True) -> int:
     found, skipped = _survey()
     for unit, why in skipped:
         print(f"note: {unit} is not parkable right now: {why}", file=sys.stderr)
+    target: Parkable | None = None
     try:
         try:
             target = resolve(name, found)
@@ -209,6 +211,8 @@ def _do(verb: str, name: str, *, keep: bool = True) -> int:
     if refused is not None:
         return refused
     problems = execute(plan)
+    if not problems and verb == "wake" and target is not None and target.name == "gps-receiver":
+        problems = ensure_gps_attached(target.sysfs_path)
     for problem in problems:
         print(f"unverified: {problem}", file=sys.stderr)
     return EXIT_FAILED if problems else EXIT_OK

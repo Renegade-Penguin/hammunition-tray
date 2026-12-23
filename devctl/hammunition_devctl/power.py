@@ -25,27 +25,31 @@ from __future__ import annotations
 import contextlib
 import os
 import re
-import shutil
-import subprocess
+import stat
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from hammunition_devctl import datafiles, run
 from hammunition_devctl.model import DeviceEntry, Match, PowerMethod, QuietVerb
 from hammunition_devctl.rootfiles import atomic_write, dir_lock
 
 if TYPE_CHECKING:  # pragma: no cover
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
 
 
 __all__ = [
     "ALLOWED_ROOTS",
+    "DEV_ROOT",
+    "GPSD_SOCKET",
     "KEPT_RULES",
     "KeptEntry",
     "Parkable",
     "PowerError",
     "PowerPlan",
     "Write",
+    "ensure_gps_attached",
     "execute",
     "guard",
     "kept_entry",
@@ -319,7 +323,7 @@ def parkable(
     matches: list[Match],
     entries: Mapping[str, DeviceEntry],
 ) -> tuple[list[Parkable], list[tuple[str, str]]]:
-    """Which matched, attached devices can be parked — and which cannot, with why.
+    """Which matched, attached devices can be parked - and which cannot, with why.
 
     An **ambiguous** match (D-028) is parkable. D-028 governs giving a device a
     persistent name, where being wrong is silent and permanent; parking is a
@@ -374,11 +378,14 @@ def _usb_writes(p: Parkable, *, park: bool) -> tuple[Write, ...]:
             Write(path=guard(str(node / "authorized")), value="0"),
             Write(path=guard(str(node / "power" / "control")), value="auto"),
         )
-    # Waking writes `authorized` alone. Restoring power/control to "on" would
-    # undo a runtime-PM setting the operator or a udev rule may own -- the
-    # DW5930e on the field laptop has exactly such a rule -- and an authorized
-    # device is not suspended in any case.
-    return (Write(path=guard(str(node / "authorized")), value="1"),)
+    # Parking set power/control to "auto" so the port could suspend. Restore it
+    # to "on" after re-authorizing so USB runtime PM does not autosuspend a
+    # CDC-ACM GNSS receiver before gpsd opens it. PCIe modems use pci_runtime
+    # and never reach _usb_writes.
+    return (
+        Write(path=guard(str(node / "authorized")), value="1"),
+        Write(path=guard(str(node / "power" / "control")), value="on"),
+    )
 
 
 def _plan(p: Parkable, *, park: bool) -> PowerPlan:
@@ -427,22 +434,223 @@ def plan_forget(entry: KeptEntry) -> PowerPlan:
     return PowerPlan(writes=(), quiet=(), restore=True, forget=entry)
 
 
+UDEVADM_PATHS: tuple[str, ...] = ("/usr/bin/udevadm", "/sbin/udevadm")
+DEV_ROOT = Path("/dev")
+GPSD_SOCKET = Path("/run/gpsd.sock")
+GPS_WAKE_WAIT_S = 5.0
+GPS_WAKE_POLL_S = 0.25
+GPSDCTL_PATHS: tuple[str, ...] = ("/usr/sbin/gpsdctl", "/sbin/gpsdctl")
+_TTY_NAME = re.compile(r"tty[A-Za-z0-9_-]{1,32}")
+
+
 def read_kept() -> list[KeptEntry]:
     path = Path(KEPT_RULES)
+    if os.geteuid() == 0:
+        notes: list[str] = []
+        text = datafiles.read_text_as_root(path, notes)
+        if text is None:
+            if notes:
+                raise PowerError("; ".join(notes))
+            return []
+        return parse_kept(text)
     if not path.exists():
         return []
     return parse_kept(path.read_text())
 
 
+def _udevadm_path() -> str | None:
+    for candidate in UDEVADM_PATHS:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
 def _reload_udev() -> str | None:
-    if shutil.which("udevadm") is None:
-        return "udevadm is not on PATH"
-    result = subprocess.run(
-        ["udevadm", "control", "--reload"], capture_output=True, text=True, check=False
-    )
-    return (
-        None if result.returncode == 0 else (result.stderr.strip() or f"exit {result.returncode}")
-    )
+    udevadm = _udevadm_path()
+    if udevadm is None:
+        return "udevadm is not installed"
+    result = run.run((udevadm, "control", "--reload"))
+    return None if result.ok else (result.stderr.strip() or f"exit {result.returncode}")
+
+
+def _gpsdctl_path() -> str | None:
+    for candidate in GPSDCTL_PATHS:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _check_gpsd_socket(sock_path: Path) -> tuple[bool, str | None]:
+    """Inspect ``sock_path`` with ``lstat`` without following symlinks.
+
+    Returns ``(present_and_trusted, problem)``:
+    - ``(False, None)`` when absent (gpsd is not running -> no-op).
+    - ``(False, problem)`` when symlinked, not a Unix socket, unreadable, or
+      (as root) not root-owned or writable by group/other.
+    - ``(True, None)`` when safe to hand off to ``gpsdctl``.
+    """
+    try:
+        st = os.lstat(sock_path)
+    except FileNotFoundError:
+        return False, None
+    except OSError as exc:
+        return False, f"could not inspect {sock_path} ({exc})"
+    if stat.S_ISLNK(st.st_mode):
+        return False, f"refusing to use {sock_path}: it is a symlink"
+    if not stat.S_ISSOCK(st.st_mode):
+        return False, f"refusing to use {sock_path}: it is not a Unix socket"
+    if os.geteuid() == 0:
+        if st.st_uid != 0:
+            return False, f"refusing to use {sock_path}: it is not owned by root"
+        if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            return False, f"refusing to use {sock_path}: it is writable by group or other"
+        try:
+            parent_st = os.lstat(sock_path.parent)
+        except OSError as exc:
+            return False, f"could not inspect {sock_path.parent} ({exc})"
+        if stat.S_ISLNK(parent_st.st_mode) or not stat.S_ISDIR(parent_st.st_mode):
+            return False, f"refusing to use {sock_path}: parent directory is not a real directory"
+        if parent_st.st_uid != 0:
+            return False, f"refusing to use {sock_path}: parent directory is not owned by root"
+        if parent_st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            return (
+                False,
+                f"refusing to use {sock_path}: parent directory is writable by group or other",
+            )
+    return True, None
+
+
+def _find_ttys(sysfs_path: str) -> list[str]:
+    """Sorted tty device basenames (such as ``ttyACM0``) under ``sysfs_path``.
+
+    Checks CDC-ACM (``<node>/*/tty/tty*``), USB-serial (``<node>/*/*/tty/tty*``),
+    and sibling interface symlinks under the bus directory
+    (``<parent>/<address>:*/tty/tty*``).
+    """
+    node = Path(sysfs_path)
+    found: set[str] = set()
+    for matches in (node.glob("*/tty/tty*"), node.glob("*/*/tty/tty*")):
+        for entry in matches:
+            if _TTY_NAME.fullmatch(entry.name):
+                found.add(entry.name)
+    if not found and node.name:
+        for matches in (
+            node.parent.glob(f"{node.name}:*/tty/tty*"),
+            node.parent.glob(f"{node.name}:*/*/tty/tty*"),
+        ):
+            for entry in matches:
+                if _TTY_NAME.fullmatch(entry.name):
+                    found.add(entry.name)
+    return sorted(found)
+
+
+def _check_dev_tty(
+    dev_root: Path,
+    tty_name: str,
+    *,
+    is_tty_node: Callable[[int], bool] = stat.S_ISCHR,
+) -> tuple[str | None, str | None]:
+    """Verify ``dev_root / tty_name`` exists, is not a symlink, and matches ``is_tty_node``."""
+    if not _TTY_NAME.fullmatch(tty_name):
+        return None, f"refusing invalid tty name {tty_name!r}"
+    dev_path = dev_root / tty_name
+    try:
+        st = os.lstat(dev_path)
+    except FileNotFoundError:
+        return None, None
+    except OSError as exc:
+        return None, f"could not inspect {dev_path} ({exc})"
+    if stat.S_ISLNK(st.st_mode):
+        return None, f"refusing to pass {dev_path} to gpsdctl: it is a symlink"
+    if not is_tty_node(st.st_mode):
+        return None, f"refusing to pass {dev_path} to gpsdctl: it is not a character device"
+    return str(dev_path), None
+
+
+def ensure_gps_attached(
+    sysfs_path: str,
+    *,
+    wait_s: float = GPS_WAKE_WAIT_S,
+    poll_s: float = GPS_WAKE_POLL_S,
+    sleep: Callable[[float], None] = time.sleep,
+    monotonic: Callable[[], float] = time.monotonic,
+    find_ttys: Callable[[str], list[str]] | None = None,
+    gpsd_socket: Path | None = None,
+    gpsdctl: str | None = None,
+    dev_root: Path | None = None,
+    is_tty_node: Callable[[int], bool] = stat.S_ISCHR,
+) -> list[str]:
+    """Wait briefly for a woken GNSS receiver's tty and run ``gpsdctl add``.
+
+    No-op when ``GPSD_SOCKET`` does not exist (gpsd is not running or not
+    installed). Fails closed if the socket is symlinked, not a Unix socket, or
+    (as root) untrusted. Otherwise waits up to ``wait_s`` for a tty under
+    ``sysfs_path`` and its character device under ``/dev``, then invokes
+    ``gpsdctl add /dev/<tty>`` directly (idempotent in ``gpsd`` when already
+    attached). Returns any problems encountered (empty list on success/no-op).
+    """
+    sock_path = GPSD_SOCKET if gpsd_socket is None else gpsd_socket
+    trusted, sock_problem = _check_gpsd_socket(sock_path)
+    if sock_problem is not None:
+        return [sock_problem]
+    if not trusted:
+        return []
+
+    lookup = _find_ttys if find_ttys is None else find_ttys
+    target_dev_root = DEV_ROOT if dev_root is None else dev_root
+    deadline = monotonic() + max(0.0, wait_s)
+
+    def _ready_devs() -> tuple[list[str], list[str], list[str]]:
+        ttys = lookup(sysfs_path)
+        devs: list[str] = []
+        dev_problems: list[str] = []
+        for tty in ttys:
+            dev_path, err = _check_dev_tty(target_dev_root, tty, is_tty_node=is_tty_node)
+            if err is not None:
+                dev_problems.append(err)
+            elif dev_path is not None:
+                devs.append(dev_path)
+        return ttys, devs, dev_problems
+
+    ttys, dev_paths, dev_problems = _ready_devs()
+    while not dev_paths and not dev_problems:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            break
+        sleep(min(poll_s, remaining))
+        ttys, dev_paths, dev_problems = _ready_devs()
+
+    if dev_problems:
+        return dev_problems
+    if not ttys:
+        return [
+            f"gps-receiver woke at {sysfs_path}, but no tty appeared within "
+            f"{wait_s:g} s for gpsd to attach"
+        ]
+    if not dev_paths:
+        joined = ", ".join(str(target_dev_root / tty) for tty in ttys)
+        return [
+            f"gps-receiver woke at {sysfs_path}, but {joined} did not appear "
+            f"within {wait_s:g} s for gpsd to attach"
+        ]
+
+    gpsdctl_bin = _gpsdctl_path() if gpsdctl is None else (gpsdctl or None)
+    if gpsdctl_bin is None:
+        joined = ", ".join(dev_paths)
+        return [
+            f"gps-receiver woke ({joined}), but gpsdctl is not installed "
+            f"so it could not be re-added to gpsd"
+        ]
+
+    problems: list[str] = []
+    for dev_path in dev_paths:
+        result = run.run((gpsdctl_bin, "add", dev_path))
+        if not result.ok:
+            detail = result.stderr.strip() or f"exit {result.returncode}"
+            problems.append(
+                f"gps-receiver woke ({dev_path}), but gpsdctl add failed ({detail})"
+            )
+    return problems
 
 
 def _write_kept(entries: list[KeptEntry]) -> None:
@@ -462,38 +670,68 @@ def _kept_lock() -> contextlib.AbstractContextManager[None]:
     return dir_lock(Path(_guard_kept(KEPT_RULES)).parent)
 
 
-def _apply_kept(plan: PowerPlan) -> list[str]:
+def _apply_kept(plan: PowerPlan, *, locked: bool = False) -> list[str]:
     who = plan.keep or plan.forget
     assert who is not None
     try:
-        with _kept_lock():
-            current = read_kept()
-            wanted = [e for e in current if not (plan.forget and e.same_device(plan.forget))]
-            if plan.keep and not any(e.same_device(plan.keep) for e in wanted):
-                wanted.append(plan.keep)
-            if wanted == current:
+        with contextlib.nullcontext() if locked else _kept_lock():
+            try:
+                current = read_kept()
+                wanted = [e for e in current if not (plan.forget and e.same_device(plan.forget))]
+                if plan.keep and not any(e.same_device(plan.keep) for e in wanted):
+                    wanted.append(plan.keep)
+                changed = wanted != current
+                if changed:
+                    _write_kept(wanted)
+                    after = read_kept()
+                else:
+                    after = current
+            except (OSError, PowerError) as exc:
+                if plan.keep:
+                    return [f"{who.name} is parked now but will not stay parked: {exc}"]
+                return [f"{who.name}'s kept entry could not be removed: {exc}"]
+            if changed:
+                if plan.keep and not any(e.same_device(plan.keep) for e in after):
+                    return [
+                        f"{who.name} is parked now but will not stay parked: the entry did not read back"
+                    ]
+                if plan.forget and any(e.same_device(plan.forget) for e in after):
+                    return [f"{who.name}'s kept entry is still in {KEPT_RULES} after removing it"]
+            elif not (plan.restore and plan.forget is not None):
                 return []
-            _write_kept(wanted)
-            after = read_kept()
+            reason = _reload_udev()
+            if reason is not None:
+                if plan.keep:
+                    return [
+                        f"udev did not reload its rules ({reason}); the entry applies from the next boot"
+                    ]
+                if plan.restore:
+                    if not changed:
+                        return [
+                            f"udev did not reload its rules ({reason}); any previously removed "
+                            f"entry may still apply to a replug until udev reloads or the machine reboots"
+                        ]
+                    try:
+                        _write_kept(current)
+                    except (OSError, PowerError) as rb_exc:
+                        return [
+                            f"udev did not reload its rules ({reason}); the removed entry still "
+                            f"applies to a replug until udev reloads or the machine reboots; "
+                            f"failed to restore {KEPT_RULES} ({rb_exc})"
+                        ]
+                    return [
+                        f"udev did not reload its rules ({reason}); restored {KEPT_RULES} so "
+                        f"retrying wake will re-attempt removal and reload"
+                    ]
+                return [
+                    f"udev did not reload its rules ({reason}); the removed entry still applies "
+                    f"to a replug until udev reloads or the machine reboots"
+                ]
+            return []
     except (OSError, PowerError) as exc:
         if plan.keep:
             return [f"{who.name} is parked now but will not stay parked: {exc}"]
         return [f"{who.name}'s kept entry could not be removed: {exc}"]
-    if plan.keep and not any(e.same_device(plan.keep) for e in after):
-        return [f"{who.name} is parked now but will not stay parked: the entry did not read back"]
-    if plan.forget and any(e.same_device(plan.forget) for e in after):
-        return [f"{who.name}'s kept entry is still in {KEPT_RULES} after removing it"]
-    reason = _reload_udev()
-    if reason is not None:
-        if plan.keep:
-            return [
-                f"udev did not reload its rules ({reason}); the entry applies from the next boot"
-            ]
-        return [
-            f"udev did not reload its rules ({reason}); the removed entry still applies "
-            f"to a replug until udev reloads or the machine reboots"
-        ]
-    return []
 
 
 def execute(plan: PowerPlan) -> list[str]:
@@ -518,31 +756,60 @@ def execute(plan: PowerPlan) -> list[str]:
     escape hatch built in.
 
     **A failed write stops the plan; it does not move on to the next one.**
-    ``plan_park`` orders its writes ``authorized`` then ``power/control``,
-    and ``_usb_writes`` deliberately never restores ``power/control`` on
-    wake -- doing so would clobber a runtime-PM setting the operator or a
-    udev rule may already own. If the ``authorized`` write raised or did not
-    read back and the loop carried on to write ``power/control`` anyway, the
-    device would be left with runtime PM enabled while still authorized and
-    live -- a side effect no shipped verb undoes, since `wake` only ever
-    writes ``authorized``. Stopping at the first problem leaves every write
-    after it untouched instead.
+    ``plan_park`` orders its writes ``authorized`` then ``power/control``;
+    if the ``authorized`` write raised or did not read back and the loop
+    carried on to write ``power/control`` anyway, the device would be left
+    with runtime PM enabled while still authorized and live. Stopping at the
+    first problem leaves every write after it untouched instead.
+
+    **On wake, the kept-parked udev rule is removed and udev reloaded before
+    writing ``authorized=1``, failing closed if either fails.** A USB GNSS
+    receiver that resets or re-enumerates during wake would otherwise match
+    the stale kept rule and be immediately re-parked by udev. Whenever a plan
+    carries a ``keep`` or ``forget`` entry, the rules-directory ``flock`` is
+    held across both the kept-rule/udev step and the sysfs writes so a
+    concurrent ``park`` and ``wake`` cannot interleave and leave a live
+    device with a kept-parked rule.
     """
-    problems: list[str] = []
-    for write in plan.writes:
-        target = Path(guard(write.path))
-        try:
-            target.write_text(write.value)
-        except OSError as exc:
-            problems.append(f"{write.path}: could not write {write.value!r} ({exc})")
-            break
-        seen = _read(target)
-        if seen != write.value:
-            problems.append(
-                f"{write.path}: wrote {write.value!r} and read back {seen!r} — "
-                f"the write reported success and did not take"
-            )
-            break
-    if problems or (plan.keep is None and plan.forget is None):
+    guarded = [(write, Path(guard(write.path))) for write in plan.writes]
+    needs_kept = plan.keep is not None or plan.forget is not None
+    kept_before = plan.restore and plan.forget is not None
+
+    def _run_plan(*, locked: bool) -> list[str]:
+        problems: list[str] = []
+        if kept_before:
+            kept_problems = _apply_kept(plan, locked=locked)
+            if kept_problems:
+                return kept_problems
+        write_failed = False
+        for write, target in guarded:
+            try:
+                target.write_text(write.value)
+            except OSError as exc:
+                problems.append(f"{write.path}: could not write {write.value!r} ({exc})")
+                write_failed = True
+                break
+            seen = _read(target)
+            if seen != write.value:
+                problems.append(
+                    f"{write.path}: wrote {write.value!r} and read back {seen!r} - "
+                    f"the write reported success and did not take"
+                )
+                write_failed = True
+                break
+        if kept_before or write_failed or not needs_kept:
+            return problems
+        problems.extend(_apply_kept(plan, locked=locked))
         return problems
-    return _apply_kept(plan)
+
+    if not needs_kept:
+        return _run_plan(locked=False)
+    try:
+        with _kept_lock():
+            return _run_plan(locked=True)
+    except (OSError, PowerError) as exc:
+        who = plan.keep or plan.forget
+        assert who is not None
+        if plan.keep:
+            return [f"{who.name} could not lock kept rules directory: {exc}"]
+        return [f"{who.name}'s kept entry could not be removed: {exc}"]

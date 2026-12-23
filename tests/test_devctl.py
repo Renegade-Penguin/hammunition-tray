@@ -612,3 +612,36 @@ def test_wrapper_root_refuses_non_root_owned_package(monkeypatch, capsys):
     monkeypatch.setattr(devctl, "_runtime_writability_findings", lambda: (None, WritabilityFinding("/user/package", WritabilityRisk.OWNED_BY_NON_ROOT)))
     assert main(["state"]) == devctl.EXIT_UNPLANNABLE
     assert "refusing" in capsys.readouterr().err
+
+
+def test_wake_gps_receiver_calls_ensure_gps_attached_after_execute(
+    as_root: None, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attached_calls: list[str] = []
+    monkeypatch.setattr(
+        devctl, "_survey", lambda: ([_parkable("gps-receiver", "1-4", parked=True)], [])
+    )
+    monkeypatch.setattr(devctl, "execute", lambda plan: [])
+    monkeypatch.setattr(
+        devctl, "ensure_gps_attached", lambda sysfs_path: attached_calls.append(sysfs_path) or []
+    )
+    assert main(["wake", "gps-receiver"]) == 0
+    assert attached_calls == ["/sys/bus/usb/devices/1-4"]
+
+    # Non-gps-receiver device does not trigger GPS post-wake attach
+    attached_calls.clear()
+    monkeypatch.setattr(
+        devctl, "_survey", lambda: ([_parkable("sdr-rx", "1-5", parked=True)], [])
+    )
+    assert main(["wake", "sdr-rx"]) == 0
+    assert attached_calls == []
+
+    # Post-wake attach failure is surfaced as unverified exit 1
+    monkeypatch.setattr(
+        devctl, "_survey", lambda: ([_parkable("gps-receiver", "1-4", parked=True)], [])
+    )
+    monkeypatch.setattr(
+        devctl, "ensure_gps_attached", lambda sysfs_path: ["gpsdctl add failed (nope)"]
+    )
+    assert main(["wake", "gps-receiver"]) == 1
+    assert "unverified: gpsdctl add failed (nope)" in capsys.readouterr().err
