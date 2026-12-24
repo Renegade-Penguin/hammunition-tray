@@ -754,184 +754,129 @@ class Controls(unittest.TestCase):
         self.assertNotIn("repairTooltip(effectiveUplink, Date.now()", main)
 
 
-def mask_qml_non_code(source: str) -> str:
-    """Mask QML comments and string/template literal interiors with spaces, preserving line breaks."""
-    out = []
-    mode_stack = []
-    i = 0
-    n = len(source)
-
-    def consume_quoted(start: int, quote: str, keep_quotes: bool) -> int:
-        out.append(quote if keep_quotes else " ")
-        pos = start + 1
-        while pos < n:
-            cur = source[pos]
-            if cur == "\\" and pos + 1 < n:
-                nxt = source[pos + 1]
-                out.append(" ")
-                out.append(nxt if nxt in ("\n", "\r") else " ")
-                pos += 2
-                continue
-            if cur == quote:
-                out.append(cur if keep_quotes else " ")
-                return pos + 1
-            out.append(cur if cur in ("\n", "\r") else " ")
-            pos += 1
-        return pos
-
-    def consume_line_comment(start: int) -> int:
-        newline = source.find("\n", start + 2)
-        end = n if newline == -1 else newline
-        for k in range(start, end):
-            out.append(source[k] if source[k] == "\r" else " ")
-        return end
-
-    def consume_block_comment(start: int) -> int:
-        end = source.find("*/", start + 2)
-        stop = n if end == -1 else end + 2
-        for k in range(start, stop):
-            out.append(source[k] if source[k] in ("\n", "\r") else " ")
-        return stop
-
-    while i < n:
-        ch = source[i]
-        if not mode_stack:
-            if ch in ('"', "'"):
-                i = consume_quoted(i, ch, keep_quotes=True)
-                continue
-            if ch == "`":
-                out.append("`")
-                mode_stack.append("template")
-                i += 1
-                continue
-            if ch == "/" and i + 1 < n and source[i + 1] == "/":
-                i = consume_line_comment(i)
-                continue
-            if ch == "/" and i + 1 < n and source[i + 1] == "*":
-                i = consume_block_comment(i)
-                continue
-            out.append(ch)
-            i += 1
-            continue
-
-        top = mode_stack[-1]
-        if top == "template":
-            if ch == "\\" and i + 1 < n:
-                nxt = source[i + 1]
-                out.append(" ")
-                out.append(nxt if nxt in ("\n", "\r") else " ")
-                i += 2
-                continue
-            if ch == "$" and i + 1 < n and source[i + 1] == "{":
-                out.append("  ")
-                mode_stack.append(["interp", 0])
-                i += 2
-                continue
-            if ch == "`":
-                mode_stack.pop()
-                out.append("`" if not mode_stack else " ")
-                i += 1
-                continue
-            out.append(ch if ch in ("\n", "\r") else " ")
-            i += 1
-            continue
-
-        # Inside ["interp", depth]
-        if ch in ('"', "'"):
-            i = consume_quoted(i, ch, keep_quotes=False)
-            continue
-        if ch == "`":
-            out.append(" ")
-            mode_stack.append("template")
-            i += 1
-            continue
-        if ch == "/" and i + 1 < n and source[i + 1] == "/":
-            i = consume_line_comment(i)
-            continue
-        if ch == "/" and i + 1 < n and source[i + 1] == "*":
-            i = consume_block_comment(i)
-            continue
-        if ch == "{":
-            top[1] += 1
-            out.append(" ")
-            i += 1
-            continue
-        if ch == "}":
-            if top[1] == 0:
-                mode_stack.pop()
-            else:
-                top[1] -= 1
-            out.append(" ")
-            i += 1
-            continue
-        out.append(ch if ch in ("\n", "\r") else " ")
-        i += 1
-
-    return "".join(out)
+_FULL_LINE_COMMENT_RE = re.compile(r"^[ \t]*//")
+_SPDX_HEADER_RE = re.compile(
+    r"\A/\*\n \* Copyright \(C\) [^\n]*\n \* SPDX-License-Identifier: [^\n]*\n \*/\n"
+)
 
 
-def parse_qml_components(source: str):
-    """Return QML component blocks as dicts with type, parent, body, and own_body.
+def active_qml_after_spdx(source: str) -> str:
+    """Strip the leading 4-line SPDX header and forbid any other block comments."""
+    match = _SPDX_HEADER_RE.match(source)
+    if not match:
+        raise AssertionError("QML file must begin with the 4-line SPDX block comment")
+    body = source[match.end() :]
+    if "/*" in body or "*/" in body:
+        raise AssertionError("QML file must not contain block comments after the SPDX header")
+    return body
 
-    Masks comments and string literal interiors first so structural checks
-    inspect active QML elements and direct properties rather than commented-out
-    text, string decoys, or nested delegate blocks.
-    """
-    cleaned = mask_qml_non_code(source)
-    type_re = re.compile(
-        r"(?<![A-Za-z0-9_.$])((?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Z][A-Za-z0-9_]*)$"
+
+def _drop_comments(lines: list[str]) -> list[str]:
+    return [line for line in lines if line.strip() and not _FULL_LINE_COMMENT_RE.match(line)]
+
+
+def _assert_plain_prop_lines(lines: list[str], label: str) -> None:
+    for line in lines:
+        if any(tok in line for tok in ("`", "/*", "*/", "{", "}")) or line.rstrip(" \t").endswith("\\"):
+            raise AssertionError(f"unexpected syntax in {label}: {line.strip()!r}")
+
+
+def _panel_wrapper_blocks(section: str) -> tuple[list[str], list[tuple[int, int]]]:
+    lines = section.splitlines()
+    start = next(
+        (
+            i
+            for i in range(len(lines) - 1)
+            if re.fullmatch(r" {8}ColumnLayout \{[ \t]*", lines[i])
+            and re.fullmatch(r" {12}id: panel[ \t]*", lines[i + 1])
+        ),
+        None,
     )
-    nodes = []
-    own_parts = {}
-    own_cursor = {}
-    brace_stack = []
-    component_stack = []
-    for i, ch in enumerate(cleaned):
-        if ch == "{":
-            enclosing = brace_stack[-1][0] if brace_stack else None
-            if enclosing is not None:
-                own_parts[enclosing].append(cleaned[own_cursor[enclosing] : i])
-                own_parts[enclosing].append("{}")
-            j = i - 1
-            while j >= 0 and cleaned[j].isspace():
-                j -= 1
-            match = (
-                type_re.search(cleaned, max(0, j - 128), j + 1)
-                if j >= 0
-                else None
+    if start is None:
+        raise AssertionError("panel ColumnLayout not found at 8-space indent")
+    end = next(
+        (i for i in range(start + 2, len(lines)) if re.fullmatch(r" {8}\}[ \t]*", lines[i])),
+        None,
+    )
+    if end is None:
+        raise AssertionError("panel ColumnLayout closing brace not found")
+    panel = lines[start : end + 1]
+    blocks, i = [], 0
+    while i < len(panel):
+        if re.fullmatch(r" {12}ColumnLayout \{[ \t]*", panel[i]):
+            close = next(
+                (j for j in range(i + 1, len(panel)) if re.fullmatch(r" {12}\}[ \t]*", panel[j])),
+                None,
             )
-            if match:
-                idx = len(nodes)
-                parent = component_stack[-1] if component_stack else None
-                nodes.append(
-                    {
-                        "index": idx,
-                        "type": match.group(1),
-                        "parent": parent,
-                        "start": i,
-                        "end": None,
-                        "body": "",
-                        "own_body": "",
-                    }
-                )
-                own_parts[idx] = []
-                own_cursor[idx] = i + 1
-                component_stack.append(idx)
-                brace_stack.append((idx, enclosing))
-            else:
-                brace_stack.append((None, enclosing))
-        elif ch == "}":
-            if brace_stack:
-                idx, enclosing = brace_stack.pop()
-                if idx is not None:
-                    component_stack.pop()
-                    own_parts[idx].append(cleaned[own_cursor[idx] : i])
-                    nodes[idx]["end"] = i
-                    nodes[idx]["body"] = cleaned[nodes[idx]["start"] + 1 : i]
-                    nodes[idx]["own_body"] = "".join(own_parts[idx])
-                if enclosing is not None:
-                    own_cursor[enclosing] = i + 1
-    return nodes
+            if close is None:
+                raise AssertionError("unclosed 12-space ColumnLayout block")
+            blocks.append((i, close))
+            i = close + 1
+        else:
+            i += 1
+    return panel, blocks
+
+
+def extract_radio_group_block(section: str, model_line: str) -> tuple[list[str], list[str], list[str]]:
+    """Extract (container_props, delegate_props, toggled_lines) for one radio wrapper."""
+    panel, blocks = _panel_wrapper_blocks(section)
+    matches = [
+        (s, e)
+        for s, e in blocks
+        if any(line.rstrip(" \t") == model_line for line in _drop_comments(panel[s : e + 1]))
+    ]
+    if len(matches) != 1:
+        raise AssertionError(
+            f"expected 1 wrapper ColumnLayout containing {model_line.strip()!r}, found {len(matches)}"
+        )
+    s, e = matches[0]
+    block = panel[s : e + 1]
+
+    def find_one(pattern: str, lo: int, hi: int, label: str) -> int:
+        hits = [i for i in range(lo, hi) if re.fullmatch(pattern, block[i])]
+        if len(hits) != 1:
+            raise AssertionError(f"expected 1 {label} line, found {len(hits)}")
+        return hits[0]
+
+    rep = find_one(r" {16}Repeater \{[ \t]*", 1, len(block) - 1, "Repeater")
+    dlg = find_one(
+        r" {20}delegate: PlasmaComponents\.RadioButton \{[ \t]*",
+        rep + 1,
+        len(block) - 1,
+        "RadioButton delegate",
+    )
+    tog = find_one(r" {24}onToggled: \{[ \t]*", dlg + 1, len(block) - 1, "onToggled")
+    tog_end = next(
+        (i for i in range(tog + 1, len(block) - 1) if re.fullmatch(r" {24}\}[ \t]*", block[i])),
+        None,
+    )
+    if tog_end is None:
+        raise AssertionError("unclosed onToggled block")
+    trailing = _drop_comments(block[tog_end + 1 : -1])
+    if len(trailing) != 2 or not (
+        re.fullmatch(r" {20}\}[ \t]*", trailing[0]) and re.fullmatch(r" {16}\}[ \t]*", trailing[1])
+    ):
+        raise AssertionError("unexpected trailing lines after onToggled in radio wrapper")
+
+    container_props = _drop_comments(block[1:rep])
+    repeater_props = _drop_comments(block[rep + 1 : dlg])
+    delegate_props = _drop_comments(block[dlg + 1 : tog])
+    toggled_lines = _drop_comments(block[tog + 1 : tog_end])
+    if not any(line.rstrip(" \t") == model_line for line in repeater_props):
+        raise AssertionError(f"model line not directly inside Repeater: {model_line.strip()!r}")
+    for label, slice_lines in (
+        ("container_props", container_props),
+        ("repeater_props", repeater_props),
+        ("delegate_props", delegate_props),
+        ("toggled_lines", toggled_lines),
+    ):
+        _assert_plain_prop_lines(slice_lines, label)
+    return container_props, delegate_props, toggled_lines
+
+
+def _find_anchored_line(lines: list[str], indent: int, text: str) -> int | None:
+    pattern = rf" {{{indent}}}{re.escape(text)}(?:[ \t]*//[^\n]*)?"
+    return next((i for i, line in enumerate(lines) if re.fullmatch(pattern, line)), None)
 
 
 class RadioGroups(unittest.TestCase):
@@ -944,327 +889,157 @@ class RadioGroups(unittest.TestCase):
     shared exclusive group.
     """
 
-    def main(self):
-        return read(os.path.join(UI, "main.qml"))
+    UPLINK_SPEC = (
+        "                    model: (root.helperMissing || root.uplinkUnsupported || root.effectiveUplink === null || !root.effectiveUplink.present) ? [] : Controls.UPLINK_MODES",
+        "visible: !root.helperMissing && !root.uplinkUnsupported && root.effectiveUplink !== null && root.effectiveUplink.present",
+        "checked: root.effectiveUplink !== null && Controls.uplinkChecked(root.effectiveUplink, modelData)",
+        "checked = Qt.binding(() => root.effectiveUplink !== null && Controls.uplinkChecked(root.effectiveUplink, modelData));",
+        "root.setUplink(wanted);",
+    )
+    TIME_SPEC = (
+        "                    model: root.timeModes",
+        "visible: !root.helperMissing && !root.timeUnsupported && root.timeState !== null",
+        "checked: root.timeState !== null && root.timeState.mode === modelData",
+        "checked = Qt.binding(() => root.timeState !== null && root.timeState.mode === modelData);",
+        "root.setTimeMode(wanted);",
+    )
 
-    def full(self):
-        return read(os.path.join(UI, "FullRepresentation.qml"))
-
-    def assert_separate_radio_containers(self, qml_source: str):
-        nodes = parse_qml_components(qml_source)
-        radios = [node for node in nodes if node["type"] == "PlasmaComponents.RadioButton"]
-        self.assertEqual(len(radios), 2, "expected Uplink and Time RadioButton delegates")
-
-        uplink_radio = next(
-            (node for node in radios if "root.setUplink(" in node["body"]),
-            None,
-        )
-        time_radio = next(
-            (node for node in radios if "root.setTimeMode(" in node["body"]),
-            None,
-        )
-        self.assertIsNotNone(uplink_radio, "Uplink RadioButton delegate not found")
-        self.assertIsNotNone(time_radio, "Time RadioButton delegate not found")
-
-        uplink_repeater = nodes[uplink_radio["parent"]]
-        time_repeater = nodes[time_radio["parent"]]
-        self.assertEqual(uplink_repeater["type"], "Repeater")
-        self.assertEqual(time_repeater["type"], "Repeater")
-
-        uplink_container = nodes[uplink_repeater["parent"]]
-        time_container = nodes[time_repeater["parent"]]
-        self.assertEqual(uplink_container["type"], "ColumnLayout")
-        self.assertEqual(time_container["type"], "ColumnLayout")
-        self.assertNotEqual(
-            uplink_container["index"],
-            time_container["index"],
-            "Uplink and Time Repeater delegates must not share the same parent container",
-        )
-        self.assertNotRegex(
-            uplink_container["own_body"],
-            r"\bid:\s*panel\b",
-            "Uplink RadioButton Repeater container must not be the shared panel ColumnLayout",
-        )
-        self.assertNotRegex(
-            time_container["own_body"],
-            r"\bid:\s*panel\b",
-            "Time RadioButton Repeater container must not be the shared panel ColumnLayout",
+    def assert_radio_groups(self, qml_source: str) -> None:
+        body = active_qml_after_spdx(qml_source)
+        active = _drop_comments(body.splitlines())
+        radio_lines = [line for line in active if "PlasmaComponents.RadioButton" in line]
+        self.assertEqual(len(radio_lines), 2, "expected exactly 2 PlasmaComponents.RadioButton lines")
+        self.assertFalse(
+            any(re.search(r"\bautoExclusive\s*:\s*true\b", line) for line in active),
+            "FullRepresentation.qml must not enable autoExclusive: true",
         )
 
-        self.assertRegex(
-            uplink_container["own_body"],
-            r"\bLayout\.fillWidth:\s*true\b",
-            "Uplink container ColumnLayout must set Layout.fillWidth: true directly",
-        )
-        self.assertRegex(
-            uplink_container["own_body"],
-            r"\bspacing:\s*Kirigami\.Units\.smallSpacing\b",
-            "Uplink container ColumnLayout must set spacing directly",
-        )
-        self.assertIn(
-            "visible: !root.helperMissing && !root.uplinkUnsupported && root.effectiveUplink !== null && root.effectiveUplink.present",
-            uplink_container["own_body"],
-        )
+        panel, blocks = _panel_wrapper_blocks(body)
+        ranges = []
+        for model_line, visible, checked, rebind, call in (self.UPLINK_SPEC, self.TIME_SPEC):
+            matched = [
+                (s, e)
+                for s, e in blocks
+                if any(line.rstrip(" \t") == model_line for line in _drop_comments(panel[s : e + 1]))
+            ]
+            self.assertEqual(len(matched), 1)
+            ranges.append(matched[0])
+            container, delegate, toggled = extract_radio_group_block(body, model_line)
 
-        self.assertRegex(
-            time_container["own_body"],
-            r"\bLayout\.fillWidth:\s*true\b",
-            "Time container ColumnLayout must set Layout.fillWidth: true directly",
-        )
-        self.assertRegex(
-            time_container["own_body"],
-            r"\bspacing:\s*Kirigami\.Units\.smallSpacing\b",
-            "Time container ColumnLayout must set spacing directly",
-        )
-        self.assertIn(
-            "visible: !root.helperMissing && !root.timeUnsupported && root.timeState !== null",
-            time_container["own_body"],
-        )
-
-    def assert_radios_disable_auto_exclusive(self, qml_source: str):
-        nodes = parse_qml_components(qml_source)
-        radios = [node for node in nodes if node["type"] == "PlasmaComponents.RadioButton"]
-        self.assertEqual(len(radios), 2)
-        for radio in radios:
-            self.assertRegex(
-                radio["own_body"],
-                r"\bautoExclusive:\s*false\b",
-                "RadioButton delegate must set active autoExclusive: false to protect sibling checked bindings",
+            self.assertFalse(
+                any(re.match(r"^[ \t]*id\s*:\s*panel\b", line) for line in container),
+                "radio wrapper ColumnLayout must not be panel",
             )
-            self.assertNotRegex(
-                radio["body"],
-                r"\bautoExclusive:\s*true\b",
-                "RadioButton delegate must not enable autoExclusive: true",
+            for prop in ("Layout.fillWidth: true", "spacing: Kirigami.Units.smallSpacing", visible):
+                self.assertIsNotNone(
+                    _find_anchored_line(container, 16, prop),
+                    f"missing direct container property: {prop}",
+                )
+            self.assertTrue(
+                any(re.fullmatch(r" {24}autoExclusive: false(?:[ \t]*//[^\n]*)?", line) for line in delegate),
+                "RadioButton delegate must set active autoExclusive: false",
             )
+            self.assertIsNotNone(
+                _find_anchored_line(delegate, 24, checked),
+                f"missing RadioButton checked binding: {checked}",
+            )
+            rebind_idx = _find_anchored_line(toggled, 28, rebind)
+            call_idx = _find_anchored_line(toggled, 28, call)
+            self.assertIsNotNone(rebind_idx, f"missing checked rebind in onToggled: {rebind}")
+            self.assertIsNotNone(call_idx, f"missing handler call in onToggled: {call}")
+            self.assertLess(rebind_idx, call_idx)
+        self.assertNotEqual(ranges[0], ranges[1], "Uplink and Time wrappers must be distinct ColumnLayout blocks")
 
-    def test_uplink_and_time_radio_repeaters_have_separate_column_layout_parents(self):
-        self.assert_separate_radio_containers(self.full())
+    def test_uplink_and_time_radio_groups_are_isolated_and_state_driven(self):
+        self.assert_radio_groups(read(os.path.join(UI, "FullRepresentation.qml")))
 
-    def test_both_radio_button_delegates_disable_auto_exclusive(self):
-        self.assert_radios_disable_auto_exclusive(self.full())
-
-    def test_commented_out_auto_exclusive_is_rejected(self):
-        full = self.full()
-
-        line_commented = full.replace("autoExclusive: false", "// autoExclusive: false", 1)
-        self.assertNotEqual(line_commented, full)
-        with self.assertRaisesRegex(AssertionError, r"must set active autoExclusive: false"):
-            self.assert_radios_disable_auto_exclusive(line_commented)
-
-        block_commented = full.replace("autoExclusive: false", "/* autoExclusive: false */", 1)
-        self.assertNotEqual(block_commented, full)
-        with self.assertRaisesRegex(AssertionError, r"must set active autoExclusive: false"):
-            self.assert_radios_disable_auto_exclusive(block_commented)
-
-        enabled_auto_exclusive = full.replace(
-            "autoExclusive: false",
-            "autoExclusive: false\n                        autoExclusive: true",
-            1,
-        )
-        self.assertNotEqual(enabled_auto_exclusive, full)
-        with self.assertRaisesRegex(AssertionError, r"must not enable autoExclusive: true"):
-            self.assert_radios_disable_auto_exclusive(enabled_auto_exclusive)
-
-        # Container assertions check own_body, not nested delegate properties.
-        missing_container_fill = re.sub(
-            r"(ColumnLayout\s*\{\s*\n\s*)Layout\.fillWidth:\s*true(\s*\n\s*spacing:\s*Kirigami\.Units\.smallSpacing\s*\n\s*visible:\s*!root\.helperMissing && !root\.uplinkUnsupported)",
-            r"\1// Layout.fillWidth: true\2",
-            full,
-            count=1,
-        )
-        self.assertNotEqual(missing_container_fill, full)
-        with self.assertRaisesRegex(
-            AssertionError, r"Uplink container ColumnLayout must set Layout\.fillWidth: true directly"
+    def test_clicking_already_checked_radio_noops_in_main(self):
+        main = read(os.path.join(UI, "main.qml"))
+        for name, guard, downstream in (
+            (
+                "setUplink",
+                "if (Controls.uplinkChecked(effectiveUplink, mode)) return;",
+                ("Controls.uplinkNeedsConfirm(mode)", "runUplink(mode)"),
+            ),
+            (
+                "setTimeMode",
+                "if (timeState && timeState.mode === mode) return;",
+                ("exec.run(",),
+            ),
         ):
-            self.assert_separate_radio_containers(missing_container_fill)
+            matches = re.findall(
+                rf"^ {{4}}function {name}\([^)]*\) \{{\n(.*?)\n {{4}}\}}[ \t]*$",
+                main,
+                re.MULTILINE | re.DOTALL,
+            )
+            self.assertEqual(len(matches), 1, f"expected 1 {name} function in main.qml")
+            body = matches[0]
+            self.assertNotIn("/*", body)
+            self.assertNotIn("*/", body)
+            self.assertNotIn("`", body)
+            lines = _drop_comments(body.splitlines())
+            self.assertFalse(any(line.rstrip(" \t").endswith("\\") for line in lines))
+            guard_idx = _find_anchored_line(lines, 8, guard)
+            self.assertIsNotNone(guard_idx, f"missing no-op guard in {name}")
+            for token in downstream:
+                idx = next((i for i, line in enumerate(lines) if token in line), None)
+                self.assertIsNotNone(idx, f"missing {token} in {name}")
+                self.assertLess(guard_idx, idx)
 
-        # Moving a RadioButton Repeater directly back under panel must fail.
-        unwrapped_time_repeater = re.sub(
-            r"ColumnLayout\s*\{\s*\n\s*Layout\.fillWidth:\s*true\s*\n\s*spacing:\s*Kirigami\.Units\.smallSpacing\s*\n\s*visible:\s*!root\.helperMissing && !root\.timeUnsupported && root\.timeState !== null\s*\n\s*(Repeater\s*\{\s*\n\s*model:\s*root\.timeModes[\s\S]*?\n\s*\})\s*\n\s*\}",
-            r"\1",
-            full,
-            count=1,
+    def test_radio_group_checks_reject_regressions_and_decoys(self):
+        full = read(os.path.join(UI, "FullRepresentation.qml"))
+        uplink_fill = (
+            "                Layout.fillWidth: true\n"
+            "                spacing: Kirigami.Units.smallSpacing\n"
+            "                visible: !root.helperMissing && !root.uplinkUnsupported"
         )
-        self.assertNotEqual(unwrapped_time_repeater, full)
-        with self.assertRaisesRegex(
-            AssertionError, r"must not be the shared panel ColumnLayout"
-        ):
-            self.assert_separate_radio_containers(unwrapped_time_repeater)
-
-    def test_string_decoy_properties_are_rejected(self):
-        full = self.full()
-
-        double_quoted_decoy = full.replace(
-            "autoExclusive: false",
-            'property string decoy: "autoExclusive: false"',
-            1,
-        )
-        self.assertNotEqual(double_quoted_decoy, full)
-        with self.assertRaisesRegex(AssertionError, r"must set active autoExclusive: false"):
-            self.assert_radios_disable_auto_exclusive(double_quoted_decoy)
-
-        single_quoted_decoy = full.replace(
-            "autoExclusive: false",
-            "property string decoy: 'autoExclusive: false'",
-            1,
-        )
-        self.assertNotEqual(single_quoted_decoy, full)
-        with self.assertRaisesRegex(AssertionError, r"must set active autoExclusive: false"):
-            self.assert_radios_disable_auto_exclusive(single_quoted_decoy)
-
-        template_decoy = full.replace(
-            "autoExclusive: false",
-            "property string decoy: `autoExclusive: false`",
-            1,
-        )
-        self.assertNotEqual(template_decoy, full)
-        with self.assertRaisesRegex(AssertionError, r"must set active autoExclusive: false"):
-            self.assert_radios_disable_auto_exclusive(template_decoy)
-
-        nested_template_decoy = full.replace(
-            "autoExclusive: false",
-            "property string decoy: `prefix ${`autoExclusive: false`}`",
-            1,
-        )
-        self.assertNotEqual(nested_template_decoy, full)
-        with self.assertRaisesRegex(AssertionError, r"must set active autoExclusive: false"):
-            self.assert_radios_disable_auto_exclusive(nested_template_decoy)
-
-        complex_nested_template_decoy = full.replace(
-            "autoExclusive: false",
-            'property string decoy: `a ${ { x: "}" } /* } */ + `autoExclusive: false` } b`',
-            1,
-        )
-        self.assertNotEqual(complex_nested_template_decoy, full)
-        with self.assertRaisesRegex(AssertionError, r"must set active autoExclusive: false"):
-            self.assert_radios_disable_auto_exclusive(complex_nested_template_decoy)
-
-        container_fill_decoy = re.sub(
-            r"(ColumnLayout\s*\{\s*\n\s*)Layout\.fillWidth:\s*true(\s*\n\s*spacing:\s*Kirigami\.Units\.smallSpacing\s*\n\s*visible:\s*!root\.helperMissing && !root\.uplinkUnsupported)",
-            r'\1property string decoy: "Layout.fillWidth: true"\2',
-            full,
-            count=1,
-        )
-        self.assertNotEqual(container_fill_decoy, full)
-        with self.assertRaisesRegex(
-            AssertionError, r"Uplink container ColumnLayout must set Layout\.fillWidth: true directly"
-        ):
-            self.assert_separate_radio_containers(container_fill_decoy)
-
-        nested_template_container_fill_decoy = re.sub(
-            r"(ColumnLayout\s*\{\s*\n\s*)Layout\.fillWidth:\s*true(\s*\n\s*spacing:\s*Kirigami\.Units\.smallSpacing\s*\n\s*visible:\s*!root\.helperMissing && !root\.uplinkUnsupported)",
-            r"\1property string decoy: `prefix ${`Layout.fillWidth: true`}`\2",
-            full,
-            count=1,
-        )
-        self.assertNotEqual(nested_template_container_fill_decoy, full)
-        with self.assertRaisesRegex(
-            AssertionError, r"Uplink container ColumnLayout must set Layout\.fillWidth: true directly"
-        ):
-            self.assert_separate_radio_containers(nested_template_container_fill_decoy)
-
-    def test_qml_parser_masks_comments_and_strings_and_ignores_unrelated_tokens(self):
-        sample = """
-        ColumnLayout {
-            id: demo
-            // ColumnLayout { id: commentedOut }
-            /* RadioButton { autoExclusive: false } */
-            property string url: "https://example.invalid/\\"quoted\\"/{not-a-block}/*keep*/autoExclusive: false"
-            property string escaped: 'it\\'s // {still} a string'
-            property string template: `backtick {not-a-block} \\`still\\` Layout.fillWidth: true`
-            property string escapedInterp: `literal \\${escapedToken} {stillTemplate}`
-            property string nestedTemplate: `outer ${
-                { brace: "}", single: '}' } // } lineCommentToken
-                /* } blockCommentToken */
-                + `inner ${`deepInnerToken autoExclusive: false`}`
-            } tailToken`
-            property var fooBar: { "k": "v" }
-            onClicked: {
-                const nested = 1;
-            }
-            Layout.fillWidth: true
-            spacing: 4
+        mutations = {
+            "line_comment": full.replace("autoExclusive: false", "// autoExclusive: false", 1),
+            "block_comment": full.replace("autoExclusive: false", "/* autoExclusive: false */", 1),
+            "double_quoted_decoy": full.replace(
+                "autoExclusive: false", 'property string decoy: "autoExclusive: false"', 1
+            ),
+            "single_quoted_decoy": full.replace(
+                "autoExclusive: false", "property string decoy: 'autoExclusive: false'", 1
+            ),
+            "nested_template_decoy": full.replace(
+                "autoExclusive: false", "property string decoy: `prefix ${`autoExclusive: false`}`", 1
+            ),
+            "regex_template_decoy": full.replace(
+                "autoExclusive: false",
+                "property string decoy: `prefix ${/[}]/.test(x) ? `autoExclusive: false` : ''}`",
+                1,
+            ),
+            "auto_exclusive_true": full.replace(
+                "autoExclusive: false",
+                "autoExclusive: false\n                        autoExclusive: true",
+                1,
+            ),
+            "commented_container_fill": full.replace(
+                uplink_fill,
+                uplink_fill.replace("Layout.fillWidth: true", "// Layout.fillWidth: true"),
+                1,
+            ),
+            "decoy_container_fill": full.replace(
+                uplink_fill,
+                uplink_fill.replace("Layout.fillWidth: true", 'property string decoy: "Layout.fillWidth: true"'),
+                1,
+            ),
+            "unwrapped_uplink_repeater": re.sub(
+                r" {12}ColumnLayout \{\n {16}Layout\.fillWidth: true\n {16}spacing: Kirigami\.Units\.smallSpacing\n {16}visible: !root\.helperMissing && !root\.uplinkUnsupported[^\n]*\n\n( {16}Repeater \{[\s\S]*?\n {16}\})\n {12}\}",
+                lambda m: re.sub(r"^ {4}", "", m.group(1), flags=re.MULTILINE),
+                full,
+                count=1,
+            ),
+            "unwrapped_time_repeater": re.sub(
+                r" {12}ColumnLayout \{\n {16}Layout\.fillWidth: true\n {16}spacing: Kirigami\.Units\.smallSpacing\n {16}visible: !root\.helperMissing && !root\.timeUnsupported[^\n]*\n\n( {16}Repeater \{[\s\S]*?\n {16}\})\n {12}\}",
+                lambda m: re.sub(r"^ {4}", "", m.group(1), flags=re.MULTILINE),
+                full,
+                count=1,
+            ),
         }
-        """
-        masked = mask_qml_non_code(sample)
-        self.assertEqual(len(masked), len(sample))
-        self.assertEqual(masked.count("\n"), sample.count("\n"))
-        for leaked in (
-            "commentedOut",
-            "autoExclusive",
-            "example.invalid",
-            "quoted",
-            "not-a-block",
-            "still",
-            "escapedToken",
-            "stillTemplate",
-            "lineCommentToken",
-            "blockCommentToken",
-            "deepInnerToken",
-            "tailToken",
-        ):
-            self.assertNotIn(leaked, masked)
-        self.assertEqual(masked.count("Layout.fillWidth: true"), 1)
-        self.assertEqual(masked.count("spacing: 4"), 1)
-
-        nodes = parse_qml_components(sample)
-        self.assertEqual([node["type"] for node in nodes], ["ColumnLayout"])
-        self.assertIn("Layout.fillWidth: true", nodes[0]["own_body"])
-        self.assertIn("spacing: 4", nodes[0]["own_body"])
-        self.assertEqual(nodes[0]["own_body"].count("Layout.fillWidth: true"), 1)
-        self.assertNotIn("autoExclusive", nodes[0]["body"])
-        self.assertNotIn("not-a-block", nodes[0]["body"])
-        self.assertNotIn("still", nodes[0]["body"])
-        self.assertNotIn("deepInnerToken", nodes[0]["body"])
-        self.assertNotIn("tailToken", nodes[0]["body"])
-        self.assertNotIn("const nested = 1", nodes[0]["own_body"])
-        self.assertIn("const nested = 1", nodes[0]["body"])
-
-        # Unterminated constructs must still preserve exact length and newline count.
-        for unterminated in (
-            'property string a: "unterminated\nline',
-            "/* unterminated\ncomment",
-            "property string b: `unterminated\ntemplate",
-            "property string c: `unterminated ${ `nested\n",
-            "property string d: `trailing\\",
-        ):
-            masked_u = mask_qml_non_code(unterminated)
-            self.assertEqual(len(masked_u), len(unterminated))
-            self.assertEqual(masked_u.count("\n"), unterminated.count("\n"))
-
-    def test_clicking_already_checked_radio_rebinds_and_noops(self):
-        nodes = parse_qml_components(self.full())
-        radios = [node for node in nodes if node["type"] == "PlasmaComponents.RadioButton"]
-        self.assertEqual(len(radios), 2)
-        for radio in radios:
-            body = radio["body"]
-            self.assertIn("onToggled:", body)
-            self.assertIn("checked = Qt.binding(", body)
-            self.assertLess(body.index("checked = Qt.binding("), body.index("root.set"))
-
-        main = self.main()
-        set_uplink = re.search(
-            r"function setUplink\([^)]*\)\s*\{(.*?)\n    \}", main, re.DOTALL
-        )
-        self.assertIsNotNone(set_uplink)
-        uplink_body = mask_qml_non_code(set_uplink.group(1))
-        self.assertIn("if (Controls.uplinkChecked(effectiveUplink, mode)) return;", uplink_body)
-        self.assertLess(
-            uplink_body.index("Controls.uplinkChecked(effectiveUplink, mode)"),
-            uplink_body.index("Controls.uplinkNeedsConfirm(mode)"),
-        )
-        self.assertLess(
-            uplink_body.index("Controls.uplinkChecked(effectiveUplink, mode)"),
-            uplink_body.index("runUplink(mode)"),
-        )
-
-        set_time = re.search(
-            r"function setTimeMode\([^)]*\)\s*\{(.*?)\n    \}", main, re.DOTALL
-        )
-        self.assertIsNotNone(set_time)
-        time_body = mask_qml_non_code(set_time.group(1))
-        self.assertIn("if (timeState && timeState.mode === mode) return;", time_body)
-        self.assertLess(
-            time_body.index("timeState && timeState.mode === mode"),
-            time_body.index("exec.run"),
-        )
+        for name, mutated in mutations.items():
+            with self.subTest(mutation=name):
+                self.assertNotEqual(mutated, full)
+                with self.assertRaises(AssertionError):
+                    self.assert_radio_groups(mutated)
