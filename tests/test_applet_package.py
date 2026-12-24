@@ -755,47 +755,118 @@ class Controls(unittest.TestCase):
 
 
 def mask_qml_non_code(source: str) -> str:
-    """Mask QML comments and string literal interiors with spaces, preserving line breaks."""
+    """Mask QML comments and string/template literal interiors with spaces, preserving line breaks."""
     out = []
+    mode_stack = []
     i = 0
     n = len(source)
+
+    def consume_quoted(start: int, quote: str, keep_quotes: bool) -> int:
+        out.append(quote if keep_quotes else " ")
+        pos = start + 1
+        while pos < n:
+            cur = source[pos]
+            if cur == "\\" and pos + 1 < n:
+                nxt = source[pos + 1]
+                out.append(" ")
+                out.append(nxt if nxt in ("\n", "\r") else " ")
+                pos += 2
+                continue
+            if cur == quote:
+                out.append(cur if keep_quotes else " ")
+                return pos + 1
+            out.append(cur if cur in ("\n", "\r") else " ")
+            pos += 1
+        return pos
+
+    def consume_line_comment(start: int) -> int:
+        newline = source.find("\n", start + 2)
+        end = n if newline == -1 else newline
+        for k in range(start, end):
+            out.append(source[k] if source[k] == "\r" else " ")
+        return end
+
+    def consume_block_comment(start: int) -> int:
+        end = source.find("*/", start + 2)
+        stop = n if end == -1 else end + 2
+        for k in range(start, stop):
+            out.append(source[k] if source[k] in ("\n", "\r") else " ")
+        return stop
+
     while i < n:
         ch = source[i]
-        if ch in ('"', "'", "`"):
-            quote = ch
+        if not mode_stack:
+            if ch in ('"', "'"):
+                i = consume_quoted(i, ch, keep_quotes=True)
+                continue
+            if ch == "`":
+                out.append("`")
+                mode_stack.append("template")
+                i += 1
+                continue
+            if ch == "/" and i + 1 < n and source[i + 1] == "/":
+                i = consume_line_comment(i)
+                continue
+            if ch == "/" and i + 1 < n and source[i + 1] == "*":
+                i = consume_block_comment(i)
+                continue
             out.append(ch)
             i += 1
-            while i < n:
-                cur = source[i]
-                if cur == "\\" and i + 1 < n:
-                    nxt = source[i + 1]
-                    out.append(" ")
-                    out.append(nxt if nxt in ("\n", "\r") else " ")
-                    i += 2
-                    continue
-                if cur == quote:
-                    out.append(cur)
-                    i += 1
-                    break
-                out.append(cur if cur in ("\n", "\r") else " ")
+            continue
+
+        top = mode_stack[-1]
+        if top == "template":
+            if ch == "\\" and i + 1 < n:
+                nxt = source[i + 1]
+                out.append(" ")
+                out.append(nxt if nxt in ("\n", "\r") else " ")
+                i += 2
+                continue
+            if ch == "$" and i + 1 < n and source[i + 1] == "{":
+                out.append("  ")
+                mode_stack.append(["interp", 0])
+                i += 2
+                continue
+            if ch == "`":
+                mode_stack.pop()
+                out.append("`" if not mode_stack else " ")
                 i += 1
+                continue
+            out.append(ch if ch in ("\n", "\r") else " ")
+            i += 1
+            continue
+
+        # Inside ["interp", depth]
+        if ch in ('"', "'"):
+            i = consume_quoted(i, ch, keep_quotes=False)
+            continue
+        if ch == "`":
+            out.append(" ")
+            mode_stack.append("template")
+            i += 1
             continue
         if ch == "/" and i + 1 < n and source[i + 1] == "/":
-            newline = source.find("\n", i + 2)
-            end = n if newline == -1 else newline
-            for k in range(i, end):
-                out.append(source[k] if source[k] == "\r" else " ")
-            i = end
+            i = consume_line_comment(i)
             continue
         if ch == "/" and i + 1 < n and source[i + 1] == "*":
-            end = source.find("*/", i + 2)
-            stop = n if end == -1 else end + 2
-            for k in range(i, stop):
-                out.append(source[k] if source[k] in ("\n", "\r") else " ")
-            i = stop
+            i = consume_block_comment(i)
             continue
-        out.append(ch)
+        if ch == "{":
+            top[1] += 1
+            out.append(" ")
+            i += 1
+            continue
+        if ch == "}":
+            if top[1] == 0:
+                mode_stack.pop()
+            else:
+                top[1] -= 1
+            out.append(" ")
+            i += 1
+            continue
+        out.append(ch if ch in ("\n", "\r") else " ")
         i += 1
+
     return "".join(out)
 
 
@@ -1050,6 +1121,24 @@ class RadioGroups(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, r"must set active autoExclusive: false"):
             self.assert_radios_disable_auto_exclusive(template_decoy)
 
+        nested_template_decoy = full.replace(
+            "autoExclusive: false",
+            "property string decoy: `prefix ${`autoExclusive: false`}`",
+            1,
+        )
+        self.assertNotEqual(nested_template_decoy, full)
+        with self.assertRaisesRegex(AssertionError, r"must set active autoExclusive: false"):
+            self.assert_radios_disable_auto_exclusive(nested_template_decoy)
+
+        complex_nested_template_decoy = full.replace(
+            "autoExclusive: false",
+            'property string decoy: `a ${ { x: "}" } /* } */ + `autoExclusive: false` } b`',
+            1,
+        )
+        self.assertNotEqual(complex_nested_template_decoy, full)
+        with self.assertRaisesRegex(AssertionError, r"must set active autoExclusive: false"):
+            self.assert_radios_disable_auto_exclusive(complex_nested_template_decoy)
+
         container_fill_decoy = re.sub(
             r"(ColumnLayout\s*\{\s*\n\s*)Layout\.fillWidth:\s*true(\s*\n\s*spacing:\s*Kirigami\.Units\.smallSpacing\s*\n\s*visible:\s*!root\.helperMissing && !root\.uplinkUnsupported)",
             r'\1property string decoy: "Layout.fillWidth: true"\2',
@@ -1062,6 +1151,18 @@ class RadioGroups(unittest.TestCase):
         ):
             self.assert_separate_radio_containers(container_fill_decoy)
 
+        nested_template_container_fill_decoy = re.sub(
+            r"(ColumnLayout\s*\{\s*\n\s*)Layout\.fillWidth:\s*true(\s*\n\s*spacing:\s*Kirigami\.Units\.smallSpacing\s*\n\s*visible:\s*!root\.helperMissing && !root\.uplinkUnsupported)",
+            r"\1property string decoy: `prefix ${`Layout.fillWidth: true`}`\2",
+            full,
+            count=1,
+        )
+        self.assertNotEqual(nested_template_container_fill_decoy, full)
+        with self.assertRaisesRegex(
+            AssertionError, r"Uplink container ColumnLayout must set Layout\.fillWidth: true directly"
+        ):
+            self.assert_separate_radio_containers(nested_template_container_fill_decoy)
+
     def test_qml_parser_masks_comments_and_strings_and_ignores_unrelated_tokens(self):
         sample = """
         ColumnLayout {
@@ -1071,33 +1172,65 @@ class RadioGroups(unittest.TestCase):
             property string url: "https://example.invalid/\\"quoted\\"/{not-a-block}/*keep*/autoExclusive: false"
             property string escaped: 'it\\'s // {still} a string'
             property string template: `backtick {not-a-block} \\`still\\` Layout.fillWidth: true`
+            property string escapedInterp: `literal \\${escapedToken} {stillTemplate}`
+            property string nestedTemplate: `outer ${
+                { brace: "}", single: '}' } // } lineCommentToken
+                /* } blockCommentToken */
+                + `inner ${`deepInnerToken autoExclusive: false`}`
+            } tailToken`
             property var fooBar: { "k": "v" }
             onClicked: {
                 const nested = 1;
             }
             Layout.fillWidth: true
+            spacing: 4
         }
         """
         masked = mask_qml_non_code(sample)
         self.assertEqual(len(masked), len(sample))
         self.assertEqual(masked.count("\n"), sample.count("\n"))
-        self.assertNotIn("commentedOut", masked)
-        self.assertNotIn("autoExclusive", masked)
-        self.assertNotIn("example.invalid", masked)
-        self.assertNotIn("quoted", masked)
-        self.assertNotIn("not-a-block", masked)
-        self.assertNotIn("still", masked)
+        for leaked in (
+            "commentedOut",
+            "autoExclusive",
+            "example.invalid",
+            "quoted",
+            "not-a-block",
+            "still",
+            "escapedToken",
+            "stillTemplate",
+            "lineCommentToken",
+            "blockCommentToken",
+            "deepInnerToken",
+            "tailToken",
+        ):
+            self.assertNotIn(leaked, masked)
         self.assertEqual(masked.count("Layout.fillWidth: true"), 1)
+        self.assertEqual(masked.count("spacing: 4"), 1)
 
         nodes = parse_qml_components(sample)
         self.assertEqual([node["type"] for node in nodes], ["ColumnLayout"])
         self.assertIn("Layout.fillWidth: true", nodes[0]["own_body"])
+        self.assertIn("spacing: 4", nodes[0]["own_body"])
         self.assertEqual(nodes[0]["own_body"].count("Layout.fillWidth: true"), 1)
         self.assertNotIn("autoExclusive", nodes[0]["body"])
         self.assertNotIn("not-a-block", nodes[0]["body"])
         self.assertNotIn("still", nodes[0]["body"])
+        self.assertNotIn("deepInnerToken", nodes[0]["body"])
+        self.assertNotIn("tailToken", nodes[0]["body"])
         self.assertNotIn("const nested = 1", nodes[0]["own_body"])
         self.assertIn("const nested = 1", nodes[0]["body"])
+
+        # Unterminated constructs must still preserve exact length and newline count.
+        for unterminated in (
+            'property string a: "unterminated\nline',
+            "/* unterminated\ncomment",
+            "property string b: `unterminated\ntemplate",
+            "property string c: `unterminated ${ `nested\n",
+            "property string d: `trailing\\",
+        ):
+            masked_u = mask_qml_non_code(unterminated)
+            self.assertEqual(len(masked_u), len(unterminated))
+            self.assertEqual(masked_u.count("\n"), unterminated.count("\n"))
 
     def test_clicking_already_checked_radio_rebinds_and_noops(self):
         nodes = parse_qml_components(self.full())
