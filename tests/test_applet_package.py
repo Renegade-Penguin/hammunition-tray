@@ -754,32 +754,37 @@ class Controls(unittest.TestCase):
         self.assertNotIn("repairTooltip(effectiveUplink, Date.now()", main)
 
 
-def strip_qml_comments(source: str) -> str:
-    """Strip QML // and /* */ comments while preserving strings and line breaks."""
+def mask_qml_non_code(source: str) -> str:
+    """Mask QML comments and string literal interiors with spaces, preserving line breaks."""
     out = []
     i = 0
     n = len(source)
     while i < n:
         ch = source[i]
-        if ch in ('"', "'"):
+        if ch in ('"', "'", "`"):
             quote = ch
             out.append(ch)
             i += 1
             while i < n:
                 cur = source[i]
-                out.append(cur)
                 if cur == "\\" and i + 1 < n:
-                    out.append(source[i + 1])
+                    nxt = source[i + 1]
+                    out.append(" ")
+                    out.append(nxt if nxt in ("\n", "\r") else " ")
                     i += 2
                     continue
-                i += 1
                 if cur == quote:
+                    out.append(cur)
+                    i += 1
                     break
+                out.append(cur if cur in ("\n", "\r") else " ")
+                i += 1
             continue
         if ch == "/" and i + 1 < n and source[i + 1] == "/":
             newline = source.find("\n", i + 2)
             end = n if newline == -1 else newline
-            out.append(" " * (end - i))
+            for k in range(i, end):
+                out.append(source[k] if source[k] == "\r" else " ")
             i = end
             continue
         if ch == "/" and i + 1 < n and source[i + 1] == "*":
@@ -797,11 +802,11 @@ def strip_qml_comments(source: str) -> str:
 def parse_qml_components(source: str):
     """Return QML component blocks as dicts with type, parent, body, and own_body.
 
-    Strips comments first and skips string literals while walking braces so
-    structural checks inspect active QML elements and direct properties rather
-    than commented-out text or nested delegate blocks.
+    Masks comments and string literal interiors first so structural checks
+    inspect active QML elements and direct properties rather than commented-out
+    text, string decoys, or nested delegate blocks.
     """
-    cleaned = strip_qml_comments(source)
+    cleaned = mask_qml_non_code(source)
     type_re = re.compile(
         r"(?<![A-Za-z0-9_.$])((?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Z][A-Za-z0-9_]*)$"
     )
@@ -810,22 +815,7 @@ def parse_qml_components(source: str):
     own_cursor = {}
     brace_stack = []
     component_stack = []
-    i = 0
-    n = len(cleaned)
-    while i < n:
-        ch = cleaned[i]
-        if ch in ('"', "'"):
-            quote = ch
-            i += 1
-            while i < n:
-                if cleaned[i] == "\\":
-                    i += 2
-                    continue
-                if cleaned[i] == quote:
-                    i += 1
-                    break
-                i += 1
-            continue
+    for i, ch in enumerate(cleaned):
         if ch == "{":
             enclosing = brace_stack[-1][0] if brace_stack else None
             if enclosing is not None:
@@ -870,7 +860,6 @@ def parse_qml_components(source: str):
                     nodes[idx]["own_body"] = "".join(own_parts[idx])
                 if enclosing is not None:
                     own_cursor[enclosing] = i + 1
-        i += 1
     return nodes
 
 
@@ -1031,14 +1020,57 @@ class RadioGroups(unittest.TestCase):
         ):
             self.assert_separate_radio_containers(unwrapped_time_repeater)
 
-    def test_qml_parser_preserves_strings_and_ignores_unrelated_tokens(self):
+    def test_string_decoy_properties_are_rejected(self):
+        full = self.full()
+
+        double_quoted_decoy = full.replace(
+            "autoExclusive: false",
+            'property string decoy: "autoExclusive: false"',
+            1,
+        )
+        self.assertNotEqual(double_quoted_decoy, full)
+        with self.assertRaisesRegex(AssertionError, r"must set active autoExclusive: false"):
+            self.assert_radios_disable_auto_exclusive(double_quoted_decoy)
+
+        single_quoted_decoy = full.replace(
+            "autoExclusive: false",
+            "property string decoy: 'autoExclusive: false'",
+            1,
+        )
+        self.assertNotEqual(single_quoted_decoy, full)
+        with self.assertRaisesRegex(AssertionError, r"must set active autoExclusive: false"):
+            self.assert_radios_disable_auto_exclusive(single_quoted_decoy)
+
+        template_decoy = full.replace(
+            "autoExclusive: false",
+            "property string decoy: `autoExclusive: false`",
+            1,
+        )
+        self.assertNotEqual(template_decoy, full)
+        with self.assertRaisesRegex(AssertionError, r"must set active autoExclusive: false"):
+            self.assert_radios_disable_auto_exclusive(template_decoy)
+
+        container_fill_decoy = re.sub(
+            r"(ColumnLayout\s*\{\s*\n\s*)Layout\.fillWidth:\s*true(\s*\n\s*spacing:\s*Kirigami\.Units\.smallSpacing\s*\n\s*visible:\s*!root\.helperMissing && !root\.uplinkUnsupported)",
+            r'\1property string decoy: "Layout.fillWidth: true"\2',
+            full,
+            count=1,
+        )
+        self.assertNotEqual(container_fill_decoy, full)
+        with self.assertRaisesRegex(
+            AssertionError, r"Uplink container ColumnLayout must set Layout\.fillWidth: true directly"
+        ):
+            self.assert_separate_radio_containers(container_fill_decoy)
+
+    def test_qml_parser_masks_comments_and_strings_and_ignores_unrelated_tokens(self):
         sample = """
         ColumnLayout {
             id: demo
             // ColumnLayout { id: commentedOut }
             /* RadioButton { autoExclusive: false } */
-            property string url: "https://example.invalid/{not-a-block}/*keep*/"
+            property string url: "https://example.invalid/\\"quoted\\"/{not-a-block}/*keep*/autoExclusive: false"
             property string escaped: 'it\\'s // {still} a string'
+            property string template: `backtick {not-a-block} \\`still\\` Layout.fillWidth: true`
             property var fooBar: { "k": "v" }
             onClicked: {
                 const nested = 1;
@@ -1046,15 +1078,24 @@ class RadioGroups(unittest.TestCase):
             Layout.fillWidth: true
         }
         """
-        stripped = strip_qml_comments(sample)
-        self.assertIn("https://example.invalid/{not-a-block}/*keep*/", stripped)
-        self.assertIn("it\\'s // {still} a string", stripped)
-        self.assertNotIn("commentedOut", stripped)
-        self.assertNotIn("autoExclusive", stripped)
+        masked = mask_qml_non_code(sample)
+        self.assertEqual(len(masked), len(sample))
+        self.assertEqual(masked.count("\n"), sample.count("\n"))
+        self.assertNotIn("commentedOut", masked)
+        self.assertNotIn("autoExclusive", masked)
+        self.assertNotIn("example.invalid", masked)
+        self.assertNotIn("quoted", masked)
+        self.assertNotIn("not-a-block", masked)
+        self.assertNotIn("still", masked)
+        self.assertEqual(masked.count("Layout.fillWidth: true"), 1)
 
         nodes = parse_qml_components(sample)
         self.assertEqual([node["type"] for node in nodes], ["ColumnLayout"])
         self.assertIn("Layout.fillWidth: true", nodes[0]["own_body"])
+        self.assertEqual(nodes[0]["own_body"].count("Layout.fillWidth: true"), 1)
+        self.assertNotIn("autoExclusive", nodes[0]["body"])
+        self.assertNotIn("not-a-block", nodes[0]["body"])
+        self.assertNotIn("still", nodes[0]["body"])
         self.assertNotIn("const nested = 1", nodes[0]["own_body"])
         self.assertIn("const nested = 1", nodes[0]["body"])
 
@@ -1073,7 +1114,7 @@ class RadioGroups(unittest.TestCase):
             r"function setUplink\([^)]*\)\s*\{(.*?)\n    \}", main, re.DOTALL
         )
         self.assertIsNotNone(set_uplink)
-        uplink_body = strip_qml_comments(set_uplink.group(1))
+        uplink_body = mask_qml_non_code(set_uplink.group(1))
         self.assertIn("if (Controls.uplinkChecked(effectiveUplink, mode)) return;", uplink_body)
         self.assertLess(
             uplink_body.index("Controls.uplinkChecked(effectiveUplink, mode)"),
@@ -1088,7 +1129,7 @@ class RadioGroups(unittest.TestCase):
             r"function setTimeMode\([^)]*\)\s*\{(.*?)\n    \}", main, re.DOTALL
         )
         self.assertIsNotNone(set_time)
-        time_body = strip_qml_comments(set_time.group(1))
+        time_body = mask_qml_non_code(set_time.group(1))
         self.assertIn("if (timeState && timeState.mode === mode) return;", time_body)
         self.assertLess(
             time_body.index("timeState && timeState.mode === mode"),
