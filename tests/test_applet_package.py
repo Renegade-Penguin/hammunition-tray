@@ -756,18 +756,32 @@ class Controls(unittest.TestCase):
 
 _FULL_LINE_COMMENT_RE = re.compile(r"^[ \t]*//")
 _SPDX_HEADER_RE = re.compile(
-    r"\A/\*\n \* Copyright \(C\) [^\n]*\n \* SPDX-License-Identifier: [^\n]*\n \*/\n"
+    r"\A/\*\n(?: \*(?: [^\n]*)?\n)* \* SPDX-License-Identifier: [^\n]*\n(?: \*(?: [^\n]*)?\n)* \*/\n"
+)
+_FORBIDDEN_LINE_BREAKS = ("\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
+_FULL_ALLOWED_BACKTICK_LINES = (
+    '                explanation: i18n("Run `hammunition hardware apply` to install the helper and the polkit action that authorises it.")',
 )
 
 
-def active_qml_after_spdx(source: str) -> str:
-    """Strip the leading 4-line SPDX header and forbid any other block comments."""
+def active_qml_after_spdx(source: str, *, allowed_backtick_lines: tuple[str, ...] = ()) -> str:
+    """Strip the leading SPDX block comment and enforce single-line QML invariants."""
     match = _SPDX_HEADER_RE.match(source)
     if not match:
-        raise AssertionError("QML file must begin with the 4-line SPDX block comment")
+        raise AssertionError("QML file must begin with an SPDX block comment header")
+    header_inner = match.group(0)[2:-3]
+    if "/*" in header_inner or "*/" in header_inner:
+        raise AssertionError("SPDX header must be a single block comment")
+    if any(ch in source for ch in _FORBIDDEN_LINE_BREAKS):
+        raise AssertionError("QML file must use LF line endings without non-LF line breaks")
     body = source[match.end() :]
     if "/*" in body or "*/" in body:
         raise AssertionError("QML file must not contain block comments after the SPDX header")
+    for line in _drop_comments(body.splitlines()):
+        if line.rstrip(" \t").endswith("\\"):
+            raise AssertionError(f"QML line continuation is forbidden: {line.strip()!r}")
+        if "`" in line and line not in allowed_backtick_lines:
+            raise AssertionError(f"unexpected backtick in QML: {line.strip()!r}")
     return body
 
 
@@ -783,17 +797,15 @@ def _assert_plain_prop_lines(lines: list[str], label: str) -> None:
 
 def _panel_wrapper_blocks(section: str) -> tuple[list[str], list[tuple[int, int]]]:
     lines = section.splitlines()
-    start = next(
-        (
-            i
-            for i in range(len(lines) - 1)
-            if re.fullmatch(r" {8}ColumnLayout \{[ \t]*", lines[i])
-            and re.fullmatch(r" {12}id: panel[ \t]*", lines[i + 1])
-        ),
-        None,
-    )
-    if start is None:
-        raise AssertionError("panel ColumnLayout not found at 8-space indent")
+    starts = [
+        i
+        for i in range(len(lines) - 1)
+        if re.fullmatch(r" {8}ColumnLayout \{[ \t]*", lines[i])
+        and re.fullmatch(r" {12}id: panel[ \t]*", lines[i + 1])
+    ]
+    if len(starts) != 1:
+        raise AssertionError(f"expected 1 panel ColumnLayout at 8-space indent, found {len(starts)}")
+    start = starts[0]
     end = next(
         (i for i in range(start + 2, len(lines)) if re.fullmatch(r" {8}\}[ \t]*", lines[i])),
         None,
@@ -905,7 +917,7 @@ class RadioGroups(unittest.TestCase):
     )
 
     def assert_radio_groups(self, qml_source: str) -> None:
-        body = active_qml_after_spdx(qml_source)
+        body = active_qml_after_spdx(qml_source, allowed_backtick_lines=_FULL_ALLOWED_BACKTICK_LINES)
         active = _drop_comments(body.splitlines())
         radio_lines = [line for line in active if "PlasmaComponents.RadioButton" in line]
         self.assertEqual(len(radio_lines), 2, "expected exactly 2 PlasmaComponents.RadioButton lines")
@@ -950,41 +962,42 @@ class RadioGroups(unittest.TestCase):
             self.assertLess(rebind_idx, call_idx)
         self.assertNotEqual(ranges[0], ranges[1], "Uplink and Time wrappers must be distinct ColumnLayout blocks")
 
-    def test_uplink_and_time_radio_groups_are_isolated_and_state_driven(self):
-        self.assert_radio_groups(read(os.path.join(UI, "FullRepresentation.qml")))
-
-    def test_clicking_already_checked_radio_noops_in_main(self):
-        main = read(os.path.join(UI, "main.qml"))
+    def assert_main_radio_noops(self, main_source: str) -> None:
+        active_source = active_qml_after_spdx(main_source)
         for name, guard, downstream in (
             (
                 "setUplink",
                 "if (Controls.uplinkChecked(effectiveUplink, mode)) return;",
-                ("Controls.uplinkNeedsConfirm(mode)", "runUplink(mode)"),
+                (
+                    "if (Controls.uplinkNeedsConfirm(mode)) {",
+                    "runUplink(mode);",
+                ),
             ),
             (
                 "setTimeMode",
                 "if (timeState && timeState.mode === mode) return;",
-                ("exec.run(",),
+                ('exec.run("/usr/bin/pkexec " + helper + " time mode " + mode);',),
             ),
         ):
             matches = re.findall(
                 rf"^ {{4}}function {name}\([^)]*\) \{{\n(.*?)\n {{4}}\}}[ \t]*$",
-                main,
+                active_source,
                 re.MULTILINE | re.DOTALL,
             )
             self.assertEqual(len(matches), 1, f"expected 1 {name} function in main.qml")
-            body = matches[0]
-            self.assertNotIn("/*", body)
-            self.assertNotIn("*/", body)
-            self.assertNotIn("`", body)
-            lines = _drop_comments(body.splitlines())
-            self.assertFalse(any(line.rstrip(" \t").endswith("\\") for line in lines))
+            lines = _drop_comments(matches[0].splitlines())
             guard_idx = _find_anchored_line(lines, 8, guard)
             self.assertIsNotNone(guard_idx, f"missing no-op guard in {name}")
-            for token in downstream:
-                idx = next((i for i, line in enumerate(lines) if token in line), None)
-                self.assertIsNotNone(idx, f"missing {token} in {name}")
+            for stmt in downstream:
+                idx = _find_anchored_line(lines, 8, stmt)
+                self.assertIsNotNone(idx, f"missing {stmt!r} in {name}")
                 self.assertLess(guard_idx, idx)
+
+    def test_uplink_and_time_radio_groups_are_isolated_and_state_driven(self):
+        self.assert_radio_groups(read(os.path.join(UI, "FullRepresentation.qml")))
+
+    def test_clicking_already_checked_radio_noops_in_main(self):
+        self.assert_main_radio_noops(read(os.path.join(UI, "main.qml")))
 
     def test_radio_group_checks_reject_regressions_and_decoys(self):
         full = read(os.path.join(UI, "FullRepresentation.qml"))
@@ -992,6 +1005,41 @@ class RadioGroups(unittest.TestCase):
             "                Layout.fillWidth: true\n"
             "                spacing: Kirigami.Units.smallSpacing\n"
             "                visible: !root.helperMissing && !root.uplinkUnsupported"
+        )
+        uplink_wrapper_re = (
+            r" {12}ColumnLayout \{\n {16}Layout\.fillWidth: true\n {16}spacing: Kirigami\.Units\.smallSpacing\n"
+            r" {16}visible: !root\.helperMissing && !root\.uplinkUnsupported[^\n]*\n\n"
+            r"( {16}Repeater \{[\s\S]*?\n {16}\})\n {12}\}"
+        )
+        time_wrapper_re = (
+            r" {12}ColumnLayout \{\n {16}Layout\.fillWidth: true\n {16}spacing: Kirigami\.Units\.smallSpacing\n"
+            r" {16}visible: !root\.helperMissing && !root\.timeUnsupported[^\n]*\n\n"
+            r"( {16}Repeater \{[\s\S]*?\n {16}\})\n {12}\}"
+        )
+        uplink_wrapper = re.search(uplink_wrapper_re, full)
+        time_wrapper = re.search(time_wrapper_re, full)
+        self.assertIsNotNone(uplink_wrapper)
+        self.assertIsNotNone(time_wrapper)
+        copied_panel_template = (
+            "    property string decoyPanel: `\n"
+            "        ColumnLayout {\n"
+            "            id: panel\n"
+            f"{uplink_wrapper.group(0)}\n"
+            f"{time_wrapper.group(0)}\n"
+            "        }\n"
+            "    `\n"
+        )
+        stripped_live_radios = re.sub(time_wrapper_re, "", re.sub(uplink_wrapper_re, "", full, count=1), count=1)
+        unwrapped_both_radios = re.sub(
+            time_wrapper_re,
+            lambda m: re.sub(r"^ {4}", "", m.group(1), flags=re.MULTILINE),
+            re.sub(
+                uplink_wrapper_re,
+                lambda m: re.sub(r"^ {4}", "", m.group(1), flags=re.MULTILINE),
+                full,
+                count=1,
+            ),
+            count=1,
         )
         mutations = {
             "line_comment": full.replace("autoExclusive: false", "// autoExclusive: false", 1),
@@ -1026,16 +1074,41 @@ class RadioGroups(unittest.TestCase):
                 1,
             ),
             "unwrapped_uplink_repeater": re.sub(
-                r" {12}ColumnLayout \{\n {16}Layout\.fillWidth: true\n {16}spacing: Kirigami\.Units\.smallSpacing\n {16}visible: !root\.helperMissing && !root\.uplinkUnsupported[^\n]*\n\n( {16}Repeater \{[\s\S]*?\n {16}\})\n {12}\}",
+                uplink_wrapper_re,
                 lambda m: re.sub(r"^ {4}", "", m.group(1), flags=re.MULTILINE),
                 full,
                 count=1,
             ),
             "unwrapped_time_repeater": re.sub(
-                r" {12}ColumnLayout \{\n {16}Layout\.fillWidth: true\n {16}spacing: Kirigami\.Units\.smallSpacing\n {16}visible: !root\.helperMissing && !root\.timeUnsupported[^\n]*\n\n( {16}Repeater \{[\s\S]*?\n {16}\})\n {12}\}",
+                time_wrapper_re,
                 lambda m: re.sub(r"^ {4}", "", m.group(1), flags=re.MULTILINE),
                 full,
                 count=1,
+            ),
+            "template_copied_panel_removed_live": stripped_live_radios.replace(
+                "        ColumnLayout {\n            id: panel\n",
+                copied_panel_template + "        ColumnLayout {\n            id: panel\n",
+                1,
+            ),
+            "template_copied_panel_unwrapped_live": unwrapped_both_radios.replace(
+                "        ColumnLayout {\n            id: panel\n",
+                copied_panel_template + "        ColumnLayout {\n            id: panel\n",
+                1,
+            ),
+            "duplicate_panel": full.replace(
+                "    }\n}",
+                "        ColumnLayout {\n            id: panel\n        }\n    }\n}",
+                1,
+            ),
+            "line_continuation_outside_wrappers": full.replace(
+                "    id: full\n",
+                '    id: full\n    property string cont: "a \\\n        b"\n',
+                1,
+            ),
+            "unexpected_backtick_outside_wrappers": full.replace(
+                "    id: full\n",
+                "    id: full\n    property string tpl: `hello`\n",
+                1,
             ),
         }
         for name, mutated in mutations.items():
@@ -1043,3 +1116,48 @@ class RadioGroups(unittest.TestCase):
                 self.assertNotEqual(mutated, full)
                 with self.assertRaises(AssertionError):
                     self.assert_radio_groups(mutated)
+
+    def test_main_radio_noop_checks_reject_regressions_and_decoys(self):
+        main = read(os.path.join(UI, "main.qml"))
+        mutations = {
+            "run_uplink_decoy": main.replace(
+                "        runUplink(mode);",
+                '        const decoy = "runUplink(mode)";',
+                1,
+            ),
+            "exec_run_decoy": main.replace(
+                '        exec.run("/usr/bin/pkexec " + helper + " time mode " + mode);',
+                '        const decoy = "exec.run(...)";',
+                1,
+            ),
+            "uplink_confirm_decoy": main.replace(
+                "        if (Controls.uplinkNeedsConfirm(mode)) {",
+                '        const decoy = "Controls.uplinkNeedsConfirm(mode)";\n        if (false) {',
+                1,
+            ),
+            "missing_uplink_guard": main.replace(
+                "        if (Controls.uplinkChecked(effectiveUplink, mode)) return;\n",
+                "",
+                1,
+            ),
+            "missing_time_guard": main.replace(
+                "        if (timeState && timeState.mode === mode) return;\n",
+                "",
+                1,
+            ),
+            "main_template_decoy": main.replace(
+                "    id: root\n",
+                "    id: root\n    property string decoy: `tpl`\n",
+                1,
+            ),
+            "main_block_comment": main.replace(
+                "    id: root\n",
+                "    id: root\n    /* block comment */\n",
+                1,
+            ),
+        }
+        for name, mutated in mutations.items():
+            with self.subTest(mutation=name):
+                self.assertNotEqual(mutated, main)
+                with self.assertRaises(AssertionError):
+                    self.assert_main_radio_noops(mutated)
