@@ -530,19 +530,33 @@ PlasmaExtras.Representation {
                 text: root.effectiveUplink === null ? "" : Controls.uplinkIndicator(root.effectiveUplink, root.nowEpoch, root.tr)
             }
 
-            Repeater {
-                model: (root.helperMissing || root.uplinkUnsupported || root.effectiveUplink === null || !root.effectiveUplink.present) ? [] : Controls.UPLINK_MODES
-                delegate: PlasmaComponents.RadioButton {
-                    Layout.fillWidth: true
-                    text: Controls.uplinkModeLabel(modelData, root.tr)
-                    enabled: root.effectiveUplink !== null && Controls.uplinkEnabled(root.effectiveUplink, root.acting)
-                    // Bound to the row as drawn and rebound on toggle, so a
-                    // declined question leaves the truth checked.
-                    checked: root.effectiveUplink !== null && Controls.uplinkChecked(root.effectiveUplink, modelData)
-                    onToggled: {
-                        const wanted = modelData;
-                        checked = Qt.binding(() => root.effectiveUplink !== null && Controls.uplinkChecked(root.effectiveUplink, modelData));
-                        root.setUplink(wanted);
+            // Separate container from the Time radio buttons so Qt Quick
+            // Controls does not place both groups in one implicit exclusive
+            // group; hidden when unavailable so it adds no phantom spacing.
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing
+                visible: !root.helperMissing && !root.uplinkUnsupported && root.effectiveUplink !== null && root.effectiveUplink.present
+
+                Repeater {
+                    model: (root.helperMissing || root.uplinkUnsupported || root.effectiveUplink === null || !root.effectiveUplink.present) ? [] : Controls.UPLINK_MODES
+                    delegate: PlasmaComponents.RadioButton {
+                        Layout.fillWidth: true
+                        // autoExclusive is disabled so Qt Quick Controls does not
+                        // imperatively uncheck siblings and break their checked
+                        // bindings when a prompt is canceled or dismissed; checked
+                        // is state-driven and rebound in onToggled.
+                        autoExclusive: false
+                        text: Controls.uplinkModeLabel(modelData, root.tr)
+                        enabled: root.effectiveUplink !== null && Controls.uplinkEnabled(root.effectiveUplink, root.acting)
+                        // Bound to the row as drawn and rebound on toggle, so a
+                        // declined question leaves the truth checked.
+                        checked: root.effectiveUplink !== null && Controls.uplinkChecked(root.effectiveUplink, modelData)
+                        onToggled: {
+                            const wanted = modelData;
+                            checked = Qt.binding(() => root.effectiveUplink !== null && Controls.uplinkChecked(root.effectiveUplink, modelData));
+                            root.setUplink(wanted);
+                        }
                     }
                 }
             }
@@ -641,24 +655,37 @@ PlasmaExtras.Representation {
                 }
             }
 
-            Repeater {
-                model: root.timeModes
-                delegate: PlasmaComponents.RadioButton {
-                    Layout.fillWidth: true
-                    visible: !root.helperMissing && !root.timeUnsupported && root.timeState !== null
-                    // Disabled only where `time mode` would refuse: ntpsec is
-                    // not the daemon. A parked receiver greys the sentence but
-                    // the mode can still be changed, to ntp-only say.
-                    enabled: !root.acting && root.timeChoosable
-                    opacity: root.timeGreyed ? 0.6 : 1.0
-                    text: TimeLogic.modeLabel(modelData, root.tr)
-                    // Bound to the mode the helper reported and rebound on
-                    // toggle, so a dismissed prompt leaves the truth checked.
-                    checked: root.timeState !== null && root.timeState.mode === modelData
-                    onToggled: {
-                        const wanted = modelData;
-                        checked = Qt.binding(() => root.timeState !== null && root.timeState.mode === modelData);
-                        root.setTimeMode(wanted);
+            // Separate container from the Uplink radio buttons so Qt Quick
+            // Controls does not place both groups in one implicit exclusive
+            // group; hidden when unavailable so it adds no phantom spacing.
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing
+                visible: !root.helperMissing && !root.timeUnsupported && root.timeState !== null
+
+                Repeater {
+                    model: root.timeModes
+                    delegate: PlasmaComponents.RadioButton {
+                        Layout.fillWidth: true
+                        // autoExclusive is disabled so Qt Quick Controls does not
+                        // imperatively uncheck siblings and break their checked
+                        // bindings when a prompt is canceled or dismissed; checked
+                        // is state-driven and rebound in onToggled.
+                        autoExclusive: false
+                        // Disabled only where `time mode` would refuse: ntpsec is
+                        // not the daemon. A parked receiver greys the sentence but
+                        // the mode can still be changed, to ntp-only say.
+                        enabled: !root.acting && root.timeChoosable
+                        opacity: root.timeGreyed ? 0.6 : 1.0
+                        text: TimeLogic.modeLabel(modelData, root.tr)
+                        // Bound to the mode the helper reported and rebound on
+                        // toggle, so a dismissed prompt leaves the truth checked.
+                        checked: root.timeState !== null && root.timeState.mode === modelData
+                        onToggled: {
+                            const wanted = modelData;
+                            checked = Qt.binding(() => root.timeState !== null && root.timeState.mode === modelData);
+                            root.setTimeMode(wanted);
+                        }
                     }
                 }
             }

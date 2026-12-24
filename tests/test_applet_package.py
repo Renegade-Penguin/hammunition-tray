@@ -752,3 +752,412 @@ class Controls(unittest.TestCase):
         self.assertIn("onExpandedChanged: if (expanded) root.refresh()", main)
         self.assertNotIn("Date.now()", full)
         self.assertNotIn("repairTooltip(effectiveUplink, Date.now()", main)
+
+
+_FULL_LINE_COMMENT_RE = re.compile(r"^[ \t]*//")
+_SPDX_HEADER_RE = re.compile(
+    r"\A/\*\n(?: \*(?: [^\n]*)?\n)* \* SPDX-License-Identifier: [^\n]*\n(?: \*(?: [^\n]*)?\n)* \*/\n"
+)
+_FORBIDDEN_LINE_BREAKS = ("\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
+_FULL_ALLOWED_BACKTICK_LINES = (
+    '                explanation: i18n("Run `hammunition hardware apply` to install the helper and the polkit action that authorises it.")',
+)
+
+
+def active_qml_after_spdx(source: str, *, allowed_backtick_lines: tuple[str, ...] = ()) -> str:
+    """Strip the leading SPDX block comment and enforce single-line QML invariants."""
+    match = _SPDX_HEADER_RE.match(source)
+    if not match:
+        raise AssertionError("QML file must begin with an SPDX block comment header")
+    header_inner = match.group(0)[2:-3]
+    if "/*" in header_inner or "*/" in header_inner:
+        raise AssertionError("SPDX header must be a single block comment")
+    if any(ch in source for ch in _FORBIDDEN_LINE_BREAKS):
+        raise AssertionError("QML file must use LF line endings without non-LF line breaks")
+    body = source[match.end() :]
+    if "/*" in body or "*/" in body:
+        raise AssertionError("QML file must not contain block comments after the SPDX header")
+    for line in _drop_comments(body.splitlines()):
+        if line.rstrip(" \t").endswith("\\"):
+            raise AssertionError(f"QML line continuation is forbidden: {line.strip()!r}")
+        if "`" in line and line not in allowed_backtick_lines:
+            raise AssertionError(f"unexpected backtick in QML: {line.strip()!r}")
+    return body
+
+
+def _drop_comments(lines: list[str]) -> list[str]:
+    return [line for line in lines if line.strip() and not _FULL_LINE_COMMENT_RE.match(line)]
+
+
+def _assert_plain_prop_lines(lines: list[str], label: str) -> None:
+    for line in lines:
+        if any(tok in line for tok in ("`", "/*", "*/", "{", "}")) or line.rstrip(" \t").endswith("\\"):
+            raise AssertionError(f"unexpected syntax in {label}: {line.strip()!r}")
+
+
+def _panel_wrapper_blocks(section: str) -> tuple[list[str], list[tuple[int, int]]]:
+    lines = section.splitlines()
+    starts = [
+        i
+        for i in range(len(lines) - 1)
+        if re.fullmatch(r" {8}ColumnLayout \{[ \t]*", lines[i])
+        and re.fullmatch(r" {12}id: panel[ \t]*", lines[i + 1])
+    ]
+    if len(starts) != 1:
+        raise AssertionError(f"expected 1 panel ColumnLayout at 8-space indent, found {len(starts)}")
+    start = starts[0]
+    end = next(
+        (i for i in range(start + 2, len(lines)) if re.fullmatch(r" {8}\}[ \t]*", lines[i])),
+        None,
+    )
+    if end is None:
+        raise AssertionError("panel ColumnLayout closing brace not found")
+    panel = lines[start : end + 1]
+    blocks, i = [], 0
+    while i < len(panel):
+        if re.fullmatch(r" {12}ColumnLayout \{[ \t]*", panel[i]):
+            close = next(
+                (j for j in range(i + 1, len(panel)) if re.fullmatch(r" {12}\}[ \t]*", panel[j])),
+                None,
+            )
+            if close is None:
+                raise AssertionError("unclosed 12-space ColumnLayout block")
+            blocks.append((i, close))
+            i = close + 1
+        else:
+            i += 1
+    return panel, blocks
+
+
+def extract_radio_group_block(section: str, model_line: str) -> tuple[list[str], list[str], list[str]]:
+    """Extract (container_props, delegate_props, toggled_lines) for one radio wrapper."""
+    panel, blocks = _panel_wrapper_blocks(section)
+    matches = [
+        (s, e)
+        for s, e in blocks
+        if any(line.rstrip(" \t") == model_line for line in _drop_comments(panel[s : e + 1]))
+    ]
+    if len(matches) != 1:
+        raise AssertionError(
+            f"expected 1 wrapper ColumnLayout containing {model_line.strip()!r}, found {len(matches)}"
+        )
+    s, e = matches[0]
+    block = panel[s : e + 1]
+
+    def find_one(pattern: str, lo: int, hi: int, label: str) -> int:
+        hits = [i for i in range(lo, hi) if re.fullmatch(pattern, block[i])]
+        if len(hits) != 1:
+            raise AssertionError(f"expected 1 {label} line, found {len(hits)}")
+        return hits[0]
+
+    rep = find_one(r" {16}Repeater \{[ \t]*", 1, len(block) - 1, "Repeater")
+    dlg = find_one(
+        r" {20}delegate: PlasmaComponents\.RadioButton \{[ \t]*",
+        rep + 1,
+        len(block) - 1,
+        "RadioButton delegate",
+    )
+    tog = find_one(r" {24}onToggled: \{[ \t]*", dlg + 1, len(block) - 1, "onToggled")
+    tog_end = next(
+        (i for i in range(tog + 1, len(block) - 1) if re.fullmatch(r" {24}\}[ \t]*", block[i])),
+        None,
+    )
+    if tog_end is None:
+        raise AssertionError("unclosed onToggled block")
+    trailing = _drop_comments(block[tog_end + 1 : -1])
+    if len(trailing) != 2 or not (
+        re.fullmatch(r" {20}\}[ \t]*", trailing[0]) and re.fullmatch(r" {16}\}[ \t]*", trailing[1])
+    ):
+        raise AssertionError("unexpected trailing lines after onToggled in radio wrapper")
+
+    container_props = _drop_comments(block[1:rep])
+    repeater_props = _drop_comments(block[rep + 1 : dlg])
+    delegate_props = _drop_comments(block[dlg + 1 : tog])
+    toggled_lines = _drop_comments(block[tog + 1 : tog_end])
+    if not any(line.rstrip(" \t") == model_line for line in repeater_props):
+        raise AssertionError(f"model line not directly inside Repeater: {model_line.strip()!r}")
+    for label, slice_lines in (
+        ("container_props", container_props),
+        ("repeater_props", repeater_props),
+        ("delegate_props", delegate_props),
+        ("toggled_lines", toggled_lines),
+    ):
+        _assert_plain_prop_lines(slice_lines, label)
+    return container_props, delegate_props, toggled_lines
+
+
+def _find_anchored_line(lines: list[str], indent: int, text: str) -> int | None:
+    pattern = rf" {{{indent}}}{re.escape(text)}(?:[ \t]*//[^\n]*)?"
+    return next((i for i, line in enumerate(lines) if re.fullmatch(pattern, line)), None)
+
+
+class RadioGroups(unittest.TestCase):
+    """Regression tests for Plasma radio button exclusive groups (#77).
+
+    In Qt Quick Controls 2, RadioButton defaults to autoExclusive: true and
+    groups siblings that share the same direct parent Item. Repeater delegates
+    are parented directly to the Repeater's parent, so putting both Repeaters
+    directly inside the main panel ColumnLayout placed Uplink and Time in one
+    shared exclusive group.
+    """
+
+    UPLINK_SPEC = (
+        "                    model: (root.helperMissing || root.uplinkUnsupported || root.effectiveUplink === null || !root.effectiveUplink.present) ? [] : Controls.UPLINK_MODES",
+        "visible: !root.helperMissing && !root.uplinkUnsupported && root.effectiveUplink !== null && root.effectiveUplink.present",
+        "checked: root.effectiveUplink !== null && Controls.uplinkChecked(root.effectiveUplink, modelData)",
+        "checked = Qt.binding(() => root.effectiveUplink !== null && Controls.uplinkChecked(root.effectiveUplink, modelData));",
+        "root.setUplink(wanted);",
+    )
+    TIME_SPEC = (
+        "                    model: root.timeModes",
+        "visible: !root.helperMissing && !root.timeUnsupported && root.timeState !== null",
+        "checked: root.timeState !== null && root.timeState.mode === modelData",
+        "checked = Qt.binding(() => root.timeState !== null && root.timeState.mode === modelData);",
+        "root.setTimeMode(wanted);",
+    )
+
+    def assert_radio_groups(self, qml_source: str) -> None:
+        body = active_qml_after_spdx(qml_source, allowed_backtick_lines=_FULL_ALLOWED_BACKTICK_LINES)
+        active = _drop_comments(body.splitlines())
+        radio_lines = [line for line in active if "PlasmaComponents.RadioButton" in line]
+        self.assertEqual(len(radio_lines), 2, "expected exactly 2 PlasmaComponents.RadioButton lines")
+        self.assertFalse(
+            any(re.search(r"\bautoExclusive\s*:\s*true\b", line) for line in active),
+            "FullRepresentation.qml must not enable autoExclusive: true",
+        )
+
+        panel, blocks = _panel_wrapper_blocks(body)
+        ranges = []
+        for model_line, visible, checked, rebind, call in (self.UPLINK_SPEC, self.TIME_SPEC):
+            matched = [
+                (s, e)
+                for s, e in blocks
+                if any(line.rstrip(" \t") == model_line for line in _drop_comments(panel[s : e + 1]))
+            ]
+            self.assertEqual(len(matched), 1)
+            ranges.append(matched[0])
+            container, delegate, toggled = extract_radio_group_block(body, model_line)
+
+            self.assertFalse(
+                any(re.match(r"^[ \t]*id\s*:\s*panel\b", line) for line in container),
+                "radio wrapper ColumnLayout must not be panel",
+            )
+            for prop in ("Layout.fillWidth: true", "spacing: Kirigami.Units.smallSpacing", visible):
+                self.assertIsNotNone(
+                    _find_anchored_line(container, 16, prop),
+                    f"missing direct container property: {prop}",
+                )
+            self.assertTrue(
+                any(re.fullmatch(r" {24}autoExclusive: false(?:[ \t]*//[^\n]*)?", line) for line in delegate),
+                "RadioButton delegate must set active autoExclusive: false",
+            )
+            self.assertIsNotNone(
+                _find_anchored_line(delegate, 24, checked),
+                f"missing RadioButton checked binding: {checked}",
+            )
+            rebind_idx = _find_anchored_line(toggled, 28, rebind)
+            call_idx = _find_anchored_line(toggled, 28, call)
+            self.assertIsNotNone(rebind_idx, f"missing checked rebind in onToggled: {rebind}")
+            self.assertIsNotNone(call_idx, f"missing handler call in onToggled: {call}")
+            self.assertLess(rebind_idx, call_idx)
+        self.assertNotEqual(ranges[0], ranges[1], "Uplink and Time wrappers must be distinct ColumnLayout blocks")
+
+    def assert_main_radio_noops(self, main_source: str) -> None:
+        active_source = active_qml_after_spdx(main_source)
+        for name, guard, downstream in (
+            (
+                "setUplink",
+                "if (Controls.uplinkChecked(effectiveUplink, mode)) return;",
+                (
+                    "if (Controls.uplinkNeedsConfirm(mode)) {",
+                    "runUplink(mode);",
+                ),
+            ),
+            (
+                "setTimeMode",
+                "if (timeState && timeState.mode === mode) return;",
+                ('exec.run("/usr/bin/pkexec " + helper + " time mode " + mode);',),
+            ),
+        ):
+            matches = re.findall(
+                rf"^ {{4}}function {name}\([^)]*\) \{{\n(.*?)\n {{4}}\}}[ \t]*$",
+                active_source,
+                re.MULTILINE | re.DOTALL,
+            )
+            self.assertEqual(len(matches), 1, f"expected 1 {name} function in main.qml")
+            lines = _drop_comments(matches[0].splitlines())
+            guard_idx = _find_anchored_line(lines, 8, guard)
+            self.assertIsNotNone(guard_idx, f"missing no-op guard in {name}")
+            for stmt in downstream:
+                idx = _find_anchored_line(lines, 8, stmt)
+                self.assertIsNotNone(idx, f"missing {stmt!r} in {name}")
+                self.assertLess(guard_idx, idx)
+
+    def test_uplink_and_time_radio_groups_are_isolated_and_state_driven(self):
+        self.assert_radio_groups(read(os.path.join(UI, "FullRepresentation.qml")))
+
+    def test_clicking_already_checked_radio_noops_in_main(self):
+        self.assert_main_radio_noops(read(os.path.join(UI, "main.qml")))
+
+    def test_radio_group_checks_reject_regressions_and_decoys(self):
+        full = read(os.path.join(UI, "FullRepresentation.qml"))
+        uplink_fill = (
+            "                Layout.fillWidth: true\n"
+            "                spacing: Kirigami.Units.smallSpacing\n"
+            "                visible: !root.helperMissing && !root.uplinkUnsupported"
+        )
+        uplink_wrapper_re = (
+            r" {12}ColumnLayout \{\n {16}Layout\.fillWidth: true\n {16}spacing: Kirigami\.Units\.smallSpacing\n"
+            r" {16}visible: !root\.helperMissing && !root\.uplinkUnsupported[^\n]*\n\n"
+            r"( {16}Repeater \{[\s\S]*?\n {16}\})\n {12}\}"
+        )
+        time_wrapper_re = (
+            r" {12}ColumnLayout \{\n {16}Layout\.fillWidth: true\n {16}spacing: Kirigami\.Units\.smallSpacing\n"
+            r" {16}visible: !root\.helperMissing && !root\.timeUnsupported[^\n]*\n\n"
+            r"( {16}Repeater \{[\s\S]*?\n {16}\})\n {12}\}"
+        )
+        uplink_wrapper = re.search(uplink_wrapper_re, full)
+        time_wrapper = re.search(time_wrapper_re, full)
+        self.assertIsNotNone(uplink_wrapper)
+        self.assertIsNotNone(time_wrapper)
+        copied_panel_template = (
+            "    property string decoyPanel: `\n"
+            "        ColumnLayout {\n"
+            "            id: panel\n"
+            f"{uplink_wrapper.group(0)}\n"
+            f"{time_wrapper.group(0)}\n"
+            "        }\n"
+            "    `\n"
+        )
+        stripped_live_radios = re.sub(time_wrapper_re, "", re.sub(uplink_wrapper_re, "", full, count=1), count=1)
+        unwrapped_both_radios = re.sub(
+            time_wrapper_re,
+            lambda m: re.sub(r"^ {4}", "", m.group(1), flags=re.MULTILINE),
+            re.sub(
+                uplink_wrapper_re,
+                lambda m: re.sub(r"^ {4}", "", m.group(1), flags=re.MULTILINE),
+                full,
+                count=1,
+            ),
+            count=1,
+        )
+        mutations = {
+            "line_comment": full.replace("autoExclusive: false", "// autoExclusive: false", 1),
+            "block_comment": full.replace("autoExclusive: false", "/* autoExclusive: false */", 1),
+            "double_quoted_decoy": full.replace(
+                "autoExclusive: false", 'property string decoy: "autoExclusive: false"', 1
+            ),
+            "single_quoted_decoy": full.replace(
+                "autoExclusive: false", "property string decoy: 'autoExclusive: false'", 1
+            ),
+            "nested_template_decoy": full.replace(
+                "autoExclusive: false", "property string decoy: `prefix ${`autoExclusive: false`}`", 1
+            ),
+            "regex_template_decoy": full.replace(
+                "autoExclusive: false",
+                "property string decoy: `prefix ${/[}]/.test(x) ? `autoExclusive: false` : ''}`",
+                1,
+            ),
+            "auto_exclusive_true": full.replace(
+                "autoExclusive: false",
+                "autoExclusive: false\n                        autoExclusive: true",
+                1,
+            ),
+            "commented_container_fill": full.replace(
+                uplink_fill,
+                uplink_fill.replace("Layout.fillWidth: true", "// Layout.fillWidth: true"),
+                1,
+            ),
+            "decoy_container_fill": full.replace(
+                uplink_fill,
+                uplink_fill.replace("Layout.fillWidth: true", 'property string decoy: "Layout.fillWidth: true"'),
+                1,
+            ),
+            "unwrapped_uplink_repeater": re.sub(
+                uplink_wrapper_re,
+                lambda m: re.sub(r"^ {4}", "", m.group(1), flags=re.MULTILINE),
+                full,
+                count=1,
+            ),
+            "unwrapped_time_repeater": re.sub(
+                time_wrapper_re,
+                lambda m: re.sub(r"^ {4}", "", m.group(1), flags=re.MULTILINE),
+                full,
+                count=1,
+            ),
+            "template_copied_panel_removed_live": stripped_live_radios.replace(
+                "        ColumnLayout {\n            id: panel\n",
+                copied_panel_template + "        ColumnLayout {\n            id: panel\n",
+                1,
+            ),
+            "template_copied_panel_unwrapped_live": unwrapped_both_radios.replace(
+                "        ColumnLayout {\n            id: panel\n",
+                copied_panel_template + "        ColumnLayout {\n            id: panel\n",
+                1,
+            ),
+            "duplicate_panel": full.replace(
+                "    }\n}",
+                "        ColumnLayout {\n            id: panel\n        }\n    }\n}",
+                1,
+            ),
+            "line_continuation_outside_wrappers": full.replace(
+                "    id: full\n",
+                '    id: full\n    property string cont: "a \\\n        b"\n',
+                1,
+            ),
+            "unexpected_backtick_outside_wrappers": full.replace(
+                "    id: full\n",
+                "    id: full\n    property string tpl: `hello`\n",
+                1,
+            ),
+        }
+        for name, mutated in mutations.items():
+            with self.subTest(mutation=name):
+                self.assertNotEqual(mutated, full)
+                with self.assertRaises(AssertionError):
+                    self.assert_radio_groups(mutated)
+
+    def test_main_radio_noop_checks_reject_regressions_and_decoys(self):
+        main = read(os.path.join(UI, "main.qml"))
+        mutations = {
+            "run_uplink_decoy": main.replace(
+                "        runUplink(mode);",
+                '        const decoy = "runUplink(mode)";',
+                1,
+            ),
+            "exec_run_decoy": main.replace(
+                '        exec.run("/usr/bin/pkexec " + helper + " time mode " + mode);',
+                '        const decoy = "exec.run(...)";',
+                1,
+            ),
+            "uplink_confirm_decoy": main.replace(
+                "        if (Controls.uplinkNeedsConfirm(mode)) {",
+                '        const decoy = "Controls.uplinkNeedsConfirm(mode)";\n        if (false) {',
+                1,
+            ),
+            "missing_uplink_guard": main.replace(
+                "        if (Controls.uplinkChecked(effectiveUplink, mode)) return;\n",
+                "",
+                1,
+            ),
+            "missing_time_guard": main.replace(
+                "        if (timeState && timeState.mode === mode) return;\n",
+                "",
+                1,
+            ),
+            "main_template_decoy": main.replace(
+                "    id: root\n",
+                "    id: root\n    property string decoy: `tpl`\n",
+                1,
+            ),
+            "main_block_comment": main.replace(
+                "    id: root\n",
+                "    id: root\n    /* block comment */\n",
+                1,
+            ),
+        }
+        for name, mutated in mutations.items():
+            with self.subTest(mutation=name):
+                self.assertNotEqual(mutated, main)
+                with self.assertRaises(AssertionError):
+                    self.assert_main_radio_noops(mutated)
