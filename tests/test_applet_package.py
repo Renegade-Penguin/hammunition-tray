@@ -752,3 +752,181 @@ class Controls(unittest.TestCase):
         self.assertIn("onExpandedChanged: if (expanded) root.refresh()", main)
         self.assertNotIn("Date.now()", full)
         self.assertNotIn("repairTooltip(effectiveUplink, Date.now()", main)
+
+
+def parse_qml_components(source):
+    """Return QML component blocks as dicts with type, parent index, and body.
+
+    Walks braces while skipping comments and string literals so structural
+    checks inspect the actual QML element hierarchy rather than brittle regex
+    snippets.
+    """
+    type_re = re.compile(r"((?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Z][A-Za-z0-9_]*)\s*$")
+    nodes = []
+    brace_stack = []
+    component_stack = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            newline = source.find("\n", i + 2)
+            i = n if newline == -1 else newline + 1
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            end = source.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            while i < n:
+                if source[i] == "\\":
+                    i += 2
+                    continue
+                if source[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "{":
+            prefix = source[max(0, i - 120) : i]
+            match = type_re.search(prefix)
+            if match:
+                idx = len(nodes)
+                parent = component_stack[-1] if component_stack else None
+                nodes.append(
+                    {
+                        "index": idx,
+                        "type": match.group(1),
+                        "parent": parent,
+                        "start": i,
+                        "end": None,
+                        "body": "",
+                    }
+                )
+                component_stack.append(idx)
+                brace_stack.append(idx)
+            else:
+                brace_stack.append(None)
+        elif ch == "}":
+            if brace_stack:
+                idx = brace_stack.pop()
+                if idx is not None:
+                    component_stack.pop()
+                    nodes[idx]["end"] = i
+                    nodes[idx]["body"] = source[nodes[idx]["start"] + 1 : i]
+        i += 1
+    return nodes
+
+
+class RadioGroups(unittest.TestCase):
+    """Regression tests for Plasma radio button exclusive groups (#77).
+
+    In Qt Quick Controls 2, RadioButton defaults to autoExclusive: true and
+    groups siblings that share the same direct parent Item. Repeater delegates
+    are parented directly to the Repeater's parent, so putting both Repeaters
+    directly inside the main panel ColumnLayout placed Uplink and Time in one
+    shared exclusive group.
+    """
+
+    def main(self):
+        return read(os.path.join(UI, "main.qml"))
+
+    def full(self):
+        return read(os.path.join(UI, "FullRepresentation.qml"))
+
+    def test_uplink_and_time_radio_repeaters_have_separate_column_layout_parents(self):
+        nodes = parse_qml_components(self.full())
+        radios = [node for node in nodes if node["type"] == "PlasmaComponents.RadioButton"]
+        self.assertEqual(len(radios), 2, "expected Uplink and Time RadioButton delegates")
+
+        uplink_radio = next(
+            (node for node in radios if "root.setUplink(" in node["body"]),
+            None,
+        )
+        time_radio = next(
+            (node for node in radios if "root.setTimeMode(" in node["body"]),
+            None,
+        )
+        self.assertIsNotNone(uplink_radio, "Uplink RadioButton delegate not found")
+        self.assertIsNotNone(time_radio, "Time RadioButton delegate not found")
+
+        uplink_repeater = nodes[uplink_radio["parent"]]
+        time_repeater = nodes[time_radio["parent"]]
+        self.assertEqual(uplink_repeater["type"], "Repeater")
+        self.assertEqual(time_repeater["type"], "Repeater")
+
+        uplink_container = nodes[uplink_repeater["parent"]]
+        time_container = nodes[time_repeater["parent"]]
+        self.assertEqual(uplink_container["type"], "ColumnLayout")
+        self.assertEqual(time_container["type"], "ColumnLayout")
+        self.assertNotEqual(
+            uplink_container["index"],
+            time_container["index"],
+            "Uplink and Time Repeater delegates must not share the same parent container",
+        )
+        self.assertNotIn("id: panel", uplink_container["body"])
+        self.assertNotIn("id: panel", time_container["body"])
+
+        self.assertIn("Layout.fillWidth: true", uplink_container["body"])
+        self.assertIn("spacing: Kirigami.Units.smallSpacing", uplink_container["body"])
+        self.assertIn(
+            "visible: !root.helperMissing && !root.uplinkUnsupported && root.effectiveUplink !== null && root.effectiveUplink.present",
+            uplink_container["body"],
+        )
+
+        self.assertIn("Layout.fillWidth: true", time_container["body"])
+        self.assertIn("spacing: Kirigami.Units.smallSpacing", time_container["body"])
+        self.assertIn(
+            "visible: !root.helperMissing && !root.timeUnsupported && root.timeState !== null",
+            time_container["body"],
+        )
+
+    def test_both_radio_button_delegates_disable_auto_exclusive(self):
+        nodes = parse_qml_components(self.full())
+        radios = [node for node in nodes if node["type"] == "PlasmaComponents.RadioButton"]
+        self.assertEqual(len(radios), 2)
+        for radio in radios:
+            self.assertRegex(
+                radio["body"],
+                r"\bautoExclusive:\s*false\b",
+                "RadioButton delegate must set autoExclusive: false to protect sibling checked bindings",
+            )
+
+    def test_clicking_already_checked_radio_rebinds_and_noops(self):
+        nodes = parse_qml_components(self.full())
+        radios = [node for node in nodes if node["type"] == "PlasmaComponents.RadioButton"]
+        self.assertEqual(len(radios), 2)
+        for radio in radios:
+            body = radio["body"]
+            self.assertIn("onToggled:", body)
+            self.assertIn("checked = Qt.binding(", body)
+            self.assertLess(body.index("checked = Qt.binding("), body.index("root.set"))
+
+        main = self.main()
+        set_uplink = re.search(
+            r"function setUplink\([^)]*\)\s*\{(.*?)\n    \}", main, re.DOTALL
+        )
+        self.assertIsNotNone(set_uplink)
+        uplink_body = set_uplink.group(1)
+        self.assertIn("if (Controls.uplinkChecked(effectiveUplink, mode)) return;", uplink_body)
+        self.assertLess(
+            uplink_body.index("Controls.uplinkChecked(effectiveUplink, mode)"),
+            uplink_body.index("Controls.uplinkNeedsConfirm(mode)"),
+        )
+        self.assertLess(
+            uplink_body.index("Controls.uplinkChecked(effectiveUplink, mode)"),
+            uplink_body.index("runUplink(mode)"),
+        )
+
+        set_time = re.search(
+            r"function setTimeMode\([^)]*\)\s*\{(.*?)\n    \}", main, re.DOTALL
+        )
+        self.assertIsNotNone(set_time)
+        time_body = set_time.group(1)
+        self.assertIn("if (timeState && timeState.mode === mode) return;", time_body)
+        self.assertLess(
+            time_body.index("timeState && timeState.mode === mode"),
+            time_body.index("exec.run"),
+        )
